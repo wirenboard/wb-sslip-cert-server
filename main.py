@@ -151,16 +151,6 @@ class CaAttemptError(RuntimeError):
     """Issuing through one CA failed in a way another CA might handle."""
 
 
-async def run_blocking(func, *args, **kwargs):
-    """Run a blocking call (ACME client, requests, SQLite) in a worker thread.
-
-    The acme library is synchronous. Called straight from a coroutine, every
-    request to the CA stalls the event loop, so one slow CA holds up every other
-    PLC's request, including ones that would be answered from the database.
-    """
-    return await asyncio.to_thread(func, *args, **kwargs)
-
-
 def extract_identifiers(csr_pem: bytes) -> tuple[list[str], list[str]]:
     """Extract DNS and IP identifiers from a CSR.
     :param csr_pem: The CSR in PEM format.
@@ -234,12 +224,15 @@ def utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def public_key_der(cert_or_csr) -> bytes:
+    """The SubjectPublicKeyInfo of a certificate or CSR: what 'the same key' means here."""
+    return cert_or_csr.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+
+
 def certificate_matches_csr(fullchain_pem: str, csr_pem: bytes) -> bool:
     """Whether the chain's leaf certificate is for the CSR's public key."""
-    spki = (Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     leaf = x509.load_pem_x509_certificate(fullchain_pem.encode("utf8"))
-    csr = x509.load_pem_x509_csr(csr_pem)
-    return leaf.public_key().public_bytes(*spki) == csr.public_key().public_bytes(*spki)
+    return public_key_der(leaf) == public_key_der(x509.load_pem_x509_csr(csr_pem))
 
 
 def request_fingerprint(csr_pem: bytes) -> str:
@@ -249,7 +242,7 @@ def request_fingerprint(csr_pem: bytes) -> str:
     whatever else differs between them (subject order, signature, extensions).
     """
     csr = x509.load_pem_x509_csr(csr_pem)
-    digest = hashlib.sha256(csr.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo))
+    digest = hashlib.sha256(public_key_der(csr))
     dns_names, _ = extract_identifiers(csr_pem)
     for name in sorted(set(dns_names)):
         digest.update(b"\0" + name.encode("utf8"))
@@ -352,7 +345,7 @@ def _forget_inflight(wb_serial: str, task: asyncio.Task) -> None:
 
 
 async def reuse_or_issue(csr: bytes, wb_serial: str, fingerprint: str) -> str:
-    reusable = await run_blocking(find_reusable_certificate, wb_serial, fingerprint)
+    reusable = await asyncio.to_thread(find_reusable_certificate, wb_serial, fingerprint)
     if reusable is not None:
         logging.info(
             "Reusing the certificate issued for %s by %s at %s, valid until %s",
@@ -366,7 +359,7 @@ async def reuse_or_issue(csr: bytes, wb_serial: str, fingerprint: str) -> str:
     ca_name, fullchain_pem = await issue_through_cas(csr, wb_serial)
 
     try:
-        await run_blocking(store_certificate, wb_serial, fingerprint, ca_name, fullchain_pem)
+        await asyncio.to_thread(store_certificate, wb_serial, fingerprint, ca_name, fullchain_pem)
     except Exception as exc:  # pylint: disable=broad-exception-caught
         # The PLC has its certificate either way; only a later repeat request loses out.
         logging.error("Failed to store the certificate for %s", wb_serial, exc_info=exc)
@@ -384,6 +377,9 @@ def account_lock(directory_url: str) -> threading.Lock:
         return _account_locks.setdefault(directory_url, threading.Lock())
 
 
+# The acme library, requests and SQLite are synchronous. Every call to them from a coroutine
+# goes through asyncio.to_thread: called on the event loop, one slow CA would stall every
+# other PLC's request, including ones answered from the database.
 class CertificateIssuer:
     def __init__(self, provider: AcmeProvider, engine):
         self.engine = engine
@@ -514,7 +510,7 @@ class CertificateIssuer:
                     # The DNS helper runs next to us, so a plain blocking POST in a worker
                     # thread is enough; no async HTTP client is needed.
                     try:
-                        authenticator_response = await run_blocking(
+                        authenticator_response = await asyncio.to_thread(
                             requests.post, settings.dns_auth_url, data=json.dumps(data), timeout=10
                         )
                     except requests.RequestException as exc:
@@ -525,7 +521,7 @@ class CertificateIssuer:
                     await asyncio.sleep(settings.dns_auth_propagation_delay)
 
                     # Let the CA server know that we are ready for the challenge.
-                    await run_blocking(self.client_acme.answer_challenge, challb, response)
+                    await asyncio.to_thread(self.client_acme.answer_challenge, challb, response)
 
     async def poll_authorizations(
         self, orderr: messages.OrderResource, deadline: datetime.datetime
@@ -536,7 +532,7 @@ class CertificateIssuer:
         responses = []
         for url in orderr.body.authorizations:
             while datetime.datetime.now() < deadline:
-                authz_response = await run_blocking(self.client_acme._post_as_get, url)
+                authz_response = await asyncio.to_thread(self.client_acme._post_as_get, url)
                 authzr = self.client_acme._authzr_from_response(authz_response, uri=url)
                 if authzr.body.status != messages.STATUS_PENDING:  # pylint: disable=no-member
                     responses.append(authzr)
@@ -558,7 +554,7 @@ class CertificateIssuer:
 
     async def fetch_order(self, orderr: messages.OrderResource) -> messages.Order:
         """Fetch the order's current state from the CA; raise if the CA marked it invalid."""
-        response = await run_blocking(self.client_acme._post_as_get, orderr.uri)
+        response = await asyncio.to_thread(self.client_acme._post_as_get, orderr.uri)
         body = messages.Order.from_json(response.json())
         if body.status == messages.STATUS_INVALID:
             if body.error is not None:
@@ -603,12 +599,14 @@ class CertificateIssuer:
             await asyncio.sleep(1)
             body = await self.fetch_order(orderr)
             if body.status == messages.STATUS_VALID and body.certificate is not None:
-                certificate_response = await run_blocking(self.client_acme._post_as_get, body.certificate)
+                certificate_response = await asyncio.to_thread(
+                    self.client_acme._post_as_get, body.certificate
+                )
                 orderr = orderr.update(body=body, fullchain_pem=certificate_response.text)
                 if fetch_alternative_chains:
                     alt_chains_urls = self.client_acme._get_links(certificate_response, "alternate")
                     alt_chains = [
-                        (await run_blocking(self.client_acme._post_as_get, url)).text
+                        (await asyncio.to_thread(self.client_acme._post_as_get, url)).text
                         for url in alt_chains_urls
                     ]
                     orderr = orderr.update(alternative_fullchains_pem=alt_chains)
@@ -624,9 +622,9 @@ class CertificateIssuer:
         """
         deadline = datetime.datetime.now() + datetime.timedelta(seconds=settings.issuing_timeout)
         try:
-            await run_blocking(self.get_acme_client_and_account)
+            await asyncio.to_thread(self.get_acme_client_and_account)
 
-            orderr = await run_blocking(self.client_acme.new_order, csr)
+            orderr = await asyncio.to_thread(self.client_acme.new_order, csr)
             logging.debug("orderr: %s", orderr)
 
             logging.debug("Got order status: %s", orderr.body.status)
@@ -638,7 +636,7 @@ class CertificateIssuer:
             logging.debug("Got order status (2): %s", orderr.body.status)
             if orderr.body.status == messages.STATUS_READY:
                 # Finalize the order
-                orderr = await run_blocking(self.client_acme.begin_finalization, orderr)
+                orderr = await asyncio.to_thread(self.client_acme.begin_finalization, orderr)
 
             logging.debug("Got order status (3): %s", orderr.body.status)
             if orderr.body.status in [messages.STATUS_PROCESSING, messages.STATUS_VALID]:
