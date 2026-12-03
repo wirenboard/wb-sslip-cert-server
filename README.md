@@ -70,10 +70,14 @@ always gets a new certificate.
 
 To make PLCs get fresh certificates — after a CA revoked certificates, or after
 `CA_ORDER` was changed away from a CA — either set `CERT_REUSE_ENABLED=false`
-for a while, or delete the stored ones from the database, all of them or by CA:
+for a while, or delete the stored ones from the database file `DB_FILE_NAME`
+points at, all of them or by CA. The image has no `sqlite3`, so run it on the
+host against the file on the volume; the service may keep running. With the
+compose example below that is the `cert-server-db` volume's `database.db`; in
+the infra deployment it is `acme/db/database.db` next to the compose file:
 
 ```
-sqlite3 db/database.db "DELETE FROM issuedcertificate WHERE ca_name = 'zerossl';"
+sqlite3 acme/db/database.db "DELETE FROM issuedcertificate WHERE ca_name = 'zerossl';"
 ```
 
 ### The DNS-01 side
@@ -162,6 +166,8 @@ services:
       # --- misc ---
       DB_FILE_NAME: /app/data/database.db
       ISSUING_TIMEOUT: "120"
+      CERT_REUSE_ENABLED: "true"
+      CERT_REUSE_MIN_REMAINING_FRACTION: "0.5"
       LOG_LEVEL: INFO
     labels:
       traefik.enable: "true"
