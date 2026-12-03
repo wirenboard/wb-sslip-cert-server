@@ -30,20 +30,28 @@ def make_csr(key, names=(NAME,)) -> bytes:
     return csr.public_bytes(serialization.Encoding.PEM)
 
 
-def make_chain(key, days_left: float) -> str:
+ISSUER_KEY = ec.generate_private_key(ec.SECP256R1())
+
+
+def make_chain(public_key, days_left: float, lifetime_days: float = 90) -> str:
+    """A certificate for public_key, signed by a fake CA, expiring in days_left."""
     now = datetime.datetime.now(datetime.timezone.utc)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, NAME)])
+    not_after = now + datetime.timedelta(days=days_left)
     cert = (
         x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, NAME)]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Fake CA")]))
+        .public_key(public_key)
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(days=1))
-        .not_valid_after(now + datetime.timedelta(days=days_left))
-        .sign(key, hashes.SHA256())
+        .not_valid_before(not_after - datetime.timedelta(days=lifetime_days))
+        .not_valid_after(not_after)
+        .sign(ISSUER_KEY, hashes.SHA256())
     )
     return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def csr_public_key(csr: bytes):
+    return x509.load_pem_x509_csr(csr).public_key()
 
 
 @pytest.fixture(autouse=True)
@@ -53,23 +61,21 @@ def clean_db():
         session.exec(delete(main.IssuedCertificate))
         session.commit()
     yield
-    assert not main._serial_locks, "serial locks leaked"
+    assert not main._inflight, "in-flight issuances leaked"
 
 
 @pytest.fixture
 def fake_ca(monkeypatch):
-    """Replace the CAs with a slow fake that issues a self-signed chain for the CSR's key."""
+    """Replace the CAs with a slow fake that issues a certificate for the CSR's key."""
     calls = []
 
     async def issue_through_cas(csr, wb_serial):
         calls.append(wb_serial)
         await asyncio.sleep(0.2)
-        key_holder = fake_ca_keys[main.request_fingerprint(csr)]
-        return "fakeca", make_chain(key_holder, days_left=90)
+        return "fakeca", make_chain(csr_public_key(csr), days_left=90)
 
-    fake_ca_keys = {}
     monkeypatch.setattr(main, "issue_through_cas", issue_through_cas)
-    return calls, fake_ca_keys
+    return calls
 
 
 def issue(csr):
@@ -86,10 +92,9 @@ def test_fingerprint_depends_on_key_and_names_only():
 
 
 def test_concurrent_requests_for_one_serial_issue_once(fake_ca):
-    calls, keys = fake_ca
+    calls = fake_ca
     key = make_key()
     csr = make_csr(key)
-    keys[main.request_fingerprint(csr)] = key
 
     async def run():
         return await asyncio.gather(issue(csr), issue(csr), issue(csr))
@@ -99,11 +104,70 @@ def test_concurrent_requests_for_one_serial_issue_once(fake_ca):
     assert len({r["fullchain_pem"] for r in results}) == 1
 
 
-def test_repeat_request_reuses_certificate(fake_ca):
-    calls, keys = fake_ca
+def test_failure_is_shared_and_the_next_request_retries(monkeypatch):
+    calls = []
+
+    async def issue_through_cas(csr, wb_serial):
+        calls.append(wb_serial)
+        await asyncio.sleep(0.2)
+        if len(calls) == 1:
+            raise main.HTTPException(status_code=502, detail="all CAs failed")
+        return "fakeca", make_chain(csr_public_key(csr), days_left=90)
+
+    monkeypatch.setattr(main, "issue_through_cas", issue_through_cas)
+    csr = make_csr(make_key())
+
+    async def run():
+        return await asyncio.gather(issue(csr), issue(csr), return_exceptions=True)
+
+    first, second = asyncio.run(run())
+    assert calls == [SERIAL], "a request joining a running issuance must not start another"
+    assert isinstance(first, main.HTTPException) and isinstance(second, main.HTTPException)
+
+    third = asyncio.run(issue(csr))
+    assert calls == [SERIAL, SERIAL]
+    assert "fullchain_pem" in third
+
+
+def test_request_with_another_key_waits_for_the_running_issuance(monkeypatch):
+    events = []
+
+    async def issue_through_cas(csr, wb_serial):
+        events.append("start")
+        await asyncio.sleep(0.2)
+        events.append("end")
+        return "fakeca", make_chain(csr_public_key(csr), days_left=90)
+
+    monkeypatch.setattr(main, "issue_through_cas", issue_through_cas)
+
+    async def run():
+        return await asyncio.gather(issue(make_csr(make_key())), issue(make_csr(make_key())))
+
+    first, second = asyncio.run(run())
+    assert events == ["start", "end", "start", "end"]
+    assert first != second
+
+
+def test_issuance_finishes_when_the_client_goes_away(fake_ca):
+    calls = fake_ca
     key = make_key()
     csr = make_csr(key)
-    keys[main.request_fingerprint(csr)] = key
+
+    async def run():
+        request = asyncio.ensure_future(issue(csr))
+        await asyncio.sleep(0.05)
+        request.cancel()  # what a disconnected client amounts to at worst
+        await asyncio.sleep(0.4)
+
+    asyncio.run(run())
+    assert calls == [SERIAL]
+    assert main.find_reusable_certificate(SERIAL, main.request_fingerprint(csr)) is not None
+
+
+def test_repeat_request_reuses_certificate(fake_ca):
+    calls = fake_ca
+    key = make_key()
+    csr = make_csr(key)
 
     first = asyncio.run(issue(csr))
     second = asyncio.run(issue(csr))
@@ -112,11 +176,10 @@ def test_repeat_request_reuses_certificate(fake_ca):
 
 
 def test_new_key_gets_new_certificate(fake_ca):
-    calls, keys = fake_ca
+    calls = fake_ca
     for _ in range(2):
         key = make_key()
         csr = make_csr(key)
-        keys[main.request_fingerprint(csr)] = key
         asyncio.run(issue(csr))
     assert calls == [SERIAL, SERIAL]
 
@@ -124,10 +187,10 @@ def test_new_key_gets_new_certificate(fake_ca):
 def test_certificate_close_to_expiry_is_not_reused():
     key = make_key()
     fingerprint = main.request_fingerprint(make_csr(key))
-    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key, days_left=30))
+    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key.public_key(), days_left=30))
     assert main.find_reusable_certificate(SERIAL, fingerprint) is None
 
-    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key, days_left=80))
+    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key.public_key(), days_left=80))
     assert main.find_reusable_certificate(SERIAL, fingerprint) is not None
     assert main.find_reusable_certificate("otherserial", fingerprint) is None
 
@@ -135,7 +198,7 @@ def test_certificate_close_to_expiry_is_not_reused():
 def test_reuse_can_be_disabled(monkeypatch):
     key = make_key()
     fingerprint = main.request_fingerprint(make_csr(key))
-    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key, days_left=80))
+    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key.public_key(), days_left=80))
     monkeypatch.setattr(main.settings, "cert_reuse_enabled", False)
     assert main.find_reusable_certificate(SERIAL, fingerprint) is None
 

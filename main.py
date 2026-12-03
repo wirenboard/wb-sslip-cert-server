@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import datetime
 import hashlib
 import json
@@ -283,30 +282,71 @@ def store_certificate(wb_serial: str, fingerprint: str, ca_name: str, fullchain_
         session.commit()
 
 
-_serial_locks: dict[str, asyncio.Lock] = {}
-_serial_lock_users: dict[str, int] = {}
+# The issuance currently running for each PLC serial: (request fingerprint, task)
+_inflight: dict[str, tuple[str, asyncio.Task]] = {}
 
 
-@contextlib.asynccontextmanager
-async def serial_lock(wb_serial: str):
-    """Let only one request per PLC serial talk to the CAs at a time.
+async def get_certificate(csr: bytes, wb_serial: str, fingerprint: str) -> str:
+    """Return a certificate for the CSR, with at most one issuance per serial at a time.
 
-    A PLC that times out and retries while its first request is still running would
-    otherwise run two issuances for the same name side by side: both publish a TXT
-    value for the same _acme-challenge name (the second overwrites the first, so its
-    validation fails), and the CA may hand both the same order. The retry waits here
-    instead, and then normally finds the first request's certificate in the database.
+    A PLC that times out (after about a minute, while an issuance may take
+    ISSUING_TIMEOUT x len(CA_ORDER)) retries while its first request is still running.
+    Two issuances for one name side by side publish different TXT values for the same
+    _acme-challenge name, and the CA may hand both the same order, so they break each
+    other. Instead:
+
+    - a request with the same key and names joins the running issuance and gets its
+      result, a failure included, so retries during a CA outage don't pile up attempts;
+    - a request with a different key waits until the running issuance is over and then
+      starts its own.
+
+    The issuance runs as its own task and is shielded from the requests waiting on it:
+    it finishes, and its certificate is stored, even when every client has gone away.
+    This relies on a single process; with several workers each has its own _inflight.
     """
-    lock = _serial_locks.setdefault(wb_serial, asyncio.Lock())
-    _serial_lock_users[wb_serial] = _serial_lock_users.get(wb_serial, 0) + 1
+    while True:
+        running = _inflight.get(wb_serial)
+        if running is None:
+            task = asyncio.create_task(reuse_or_issue(csr, wb_serial, fingerprint))
+            _inflight[wb_serial] = (fingerprint, task)
+            task.add_done_callback(lambda done: _forget_inflight(wb_serial, done))
+            return await asyncio.shield(task)
+
+        running_fingerprint, task = running
+        if running_fingerprint == fingerprint:
+            logging.info("Joining the issuance already running for %s", wb_serial)
+            return await asyncio.shield(task)
+
+        logging.info("Waiting for the issuance running for %s with another key", wb_serial)
+        await asyncio.wait({task})
+
+
+def _forget_inflight(wb_serial: str, task: asyncio.Task) -> None:
+    running = _inflight.get(wb_serial)
+    if running is not None and running[1] is task:
+        del _inflight[wb_serial]
+
+
+async def reuse_or_issue(csr: bytes, wb_serial: str, fingerprint: str) -> str:
+    reusable = await run_blocking(find_reusable_certificate, wb_serial, fingerprint)
+    if reusable is not None:
+        logging.info(
+            "Reusing the certificate issued for %s by %s at %s, valid until %s",
+            wb_serial,
+            reusable.ca_name,
+            reusable.issued_at,
+            reusable.not_after,
+        )
+        return reusable.fullchain_pem
+
+    ca_name, fullchain_pem = await issue_through_cas(csr, wb_serial)
+
     try:
-        async with lock:
-            yield
-    finally:
-        _serial_lock_users[wb_serial] -= 1
-        if not _serial_lock_users[wb_serial]:
-            del _serial_lock_users[wb_serial]
-            del _serial_locks[wb_serial]
+        await run_blocking(store_certificate, wb_serial, fingerprint, ca_name, fullchain_pem)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        # The PLC has its certificate either way; only a later repeat request loses out.
+        logging.error("Failed to store the certificate for %s", wb_serial, exc_info=exc)
+    return fullchain_pem
 
 
 class CertificateIssuer:
@@ -646,26 +686,7 @@ async def issue_cert(
         raise HTTPException(status_code=422, detail="Invalid CSR") from exc
     fingerprint = request_fingerprint(csr)
 
-    async with serial_lock(wb_serial):
-        reusable = await run_blocking(find_reusable_certificate, wb_serial, fingerprint)
-        if reusable is not None:
-            logging.info(
-                "Reusing the certificate issued for %s by %s at %s, valid until %s",
-                wb_serial,
-                reusable.ca_name,
-                reusable.issued_at,
-                reusable.not_after,
-            )
-            return {"fullchain_pem": reusable.fullchain_pem}
-
-        ca_name, fullchain_pem = await issue_through_cas(csr, wb_serial)
-
-        try:
-            await run_blocking(store_certificate, wb_serial, fingerprint, ca_name, fullchain_pem)
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-            # The PLC has its certificate either way; only a later repeat request loses out.
-            logging.error("Failed to store the certificate for %s", wb_serial, exc_info=exc)
-
+    fullchain_pem = await get_certificate(csr, wb_serial, fingerprint)
     return {"fullchain_pem": fullchain_pem}
 
 
