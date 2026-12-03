@@ -405,14 +405,24 @@ class CertificateIssuer:
         )
 
     def get_acme_client_and_account(self):
-        # Runs in a worker thread: look the account up and register it under a lock.
-        with account_lock(self.directory_url):
-            self._get_acme_client_and_account()
+        """Set up the ACME client with this CA's account, registering the account on first use.
 
-    def _get_acme_client_and_account(self):
-        # Register account and accept TOS
+        Runs in a worker thread. Only registration takes the per-CA lock, and the account is
+        looked up again under it, so two requests arriving together on a fresh database
+        register one account. Routine issuances never wait on another one's network calls.
+        """
+        account = self.find_account()
+        if account is None:
+            with account_lock(self.directory_url):
+                account = self.find_account()
+                if account is None:
+                    self.register_account()
+                    return
+        self.use_account(account)
+
+    def find_account(self) -> CertbotBackendAccount | None:
         with Session(self.engine) as session:
-            account_db_entry = session.exec(
+            return session.exec(
                 select(CertbotBackendAccount)
                 .where(CertbotBackendAccount.email == self.email)
                 .where(CertbotBackendAccount.eab_kid == self.eab_kid)
@@ -420,57 +430,53 @@ class CertificateIssuer:
                 .where(CertbotBackendAccount.directory_url == self.directory_url)
             ).first()
 
-            # First, initialize the account key, client network instance and the directory
-            if account_db_entry is None:
-                # Never log the account key or the stored row: they hold the account's private
-                # key and the CA's EAB HMAC key.
-                self.acc_key = self.create_account_key()
-                logging.info(
-                    "No %s account for %s yet, registering a new one", self.provider_name, self.email
-                )
-                directory_url = self.directory_url
-            else:
-                logging.debug("Using %s account %s", self.provider_name, account_db_entry.account_uri)
-                self.acc_key = jose.JWK.json_loads(account_db_entry.jwk.decode("utf8"))
-                directory_url = account_db_entry.directory_url
+    def connect(self, directory_url: str):
+        net = client.ClientNetwork(self.acc_key, user_agent="serles-acme")
+        self.directory = client.ClientV2.get_directory(directory_url, net)
+        self.client_acme = client.ClientV2(self.directory, net=net)
 
-            net = client.ClientNetwork(self.acc_key, user_agent="serles-acme")
+    def use_account(self, account: CertbotBackendAccount):
+        # Never log the account key or the stored row: they hold the account's private key
+        # and the CA's EAB HMAC key.
+        logging.debug("Using %s account %s", self.provider_name, account.account_uri)
+        self.acc_key = jose.JWK.json_loads(account.jwk.decode("utf8"))
+        self.connect(account.directory_url)
+        self.client_acme.net.account = {"uri": account.account_uri}
+        self.upstream_account = account
 
-            self.directory = client.ClientV2.get_directory(directory_url, net)
-            self.client_acme = client.ClientV2(self.directory, net=net)
+    def register_account(self):
+        """Register a new account at the CA (accepting its terms) and store it."""
+        logging.info("No %s account for %s yet, registering a new one", self.provider_name, self.email)
+        self.acc_key = self.create_account_key()
+        self.connect(self.directory_url)
 
-            # Then, take care of the account
-            if account_db_entry is None:
-                account_db_entry = CertbotBackendAccount()
-                session.add(account_db_entry)
+        if self.eab_kid and self.eab_hmac_key:
+            eab = messages.ExternalAccountBinding.from_data(
+                account_public_key=self.acc_key,
+                kid=self.eab_kid,
+                hmac_key=self.eab_hmac_key,
+                directory=self.directory,
+            )
+            reg_msg = messages.NewRegistration.from_data(
+                email=self.email, terms_of_service_agreed=True, external_account_binding=eab
+            )
+        else:
+            reg_msg = messages.NewRegistration.from_data(email=self.email, terms_of_service_agreed=True)
 
-                if self.eab_kid and self.eab_hmac_key:
-                    eab = messages.ExternalAccountBinding.from_data(
-                        account_public_key=self.acc_key,
-                        kid=self.eab_kid,
-                        hmac_key=self.eab_hmac_key,
-                        directory=self.directory,
-                    )
-                    reg_msg = messages.NewRegistration.from_data(
-                        email=self.email, terms_of_service_agreed=True, external_account_binding=eab
-                    )
-                else:
-                    reg_msg = messages.NewRegistration.from_data(
-                        email=self.email, terms_of_service_agreed=True
-                    )
-
-                self.regr = self.client_acme.new_account(reg_msg)
-                account_db_entry.account_uri = self.regr.uri
-                account_db_entry.jwk = self.acc_key.json_dumps().encode("utf8")
-                account_db_entry.email = self.email
-                account_db_entry.eab_kid = self.eab_kid
-                account_db_entry.eab_hmac_key = self.eab_hmac_key
-                account_db_entry.directory_url = self.directory_url
-                session.commit()
-            else:
-                self.client_acme.net.account = {"uri": account_db_entry.account_uri}
-
-            self.upstream_account = account_db_entry
+        self.regr = self.client_acme.new_account(reg_msg)
+        account = CertbotBackendAccount(
+            account_uri=self.regr.uri,
+            jwk=self.acc_key.json_dumps().encode("utf8"),
+            email=self.email,
+            eab_kid=self.eab_kid,
+            eab_hmac_key=self.eab_hmac_key,
+            directory_url=self.directory_url,
+        )
+        with Session(self.engine) as session:
+            session.add(account)
+            session.commit()
+            session.refresh(account)
+        self.upstream_account = account
 
     async def validate_challenges(self, orderr: messages.OrderResource, deadline: datetime.datetime):
         authz_list = orderr.authorizations

@@ -63,6 +63,7 @@ def clean_db():
     main.create_db_and_tables()
     with Session(main.engine) as session:
         session.exec(delete(main.IssuedCertificate))
+        session.exec(delete(main.CertbotBackendAccount))
         session.commit()
     yield
     assert not main._inflight, "in-flight issuances leaked"
@@ -468,21 +469,58 @@ def test_garbage_csr_is_rejected_with_422(caplog):
     assert "unparsable CSR" in caplog.text
 
 
-def test_account_lookup_and_registration_run_one_at_a_time_per_ca(monkeypatch):
-    active, overlaps = [], []
+def test_concurrent_first_requests_register_one_account(monkeypatch):
+    registered, active, overlaps = [], [], []
 
-    def lookup_or_register(_self):
+    def find_account(_self):
+        return registered[0] if registered else None
+
+    def register_account(_self):
         active.append(1)
         if len(active) > 1:
             overlaps.append(len(active))
         time.sleep(0.05)
+        registered.append("account")
         active.pop()
 
-    monkeypatch.setattr(main.CertificateIssuer, "_get_acme_client_and_account", lookup_or_register)
+    monkeypatch.setattr(main.CertificateIssuer, "find_account", find_account)
+    monkeypatch.setattr(main.CertificateIssuer, "register_account", register_account)
+    monkeypatch.setattr(main.CertificateIssuer, "use_account", lambda _self, _account: None)
     issuers = [main.CertificateIssuer(main.CA_PROVIDERS[0], main.engine) for _ in range(4)]
     threads = [threading.Thread(target=issuer.get_acme_client_and_account) for issuer in issuers]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+    assert registered == ["account"]
     assert not overlaps
+
+
+def test_existing_account_is_used_without_taking_the_lock(monkeypatch):
+    used = []
+    monkeypatch.setattr(main.CertificateIssuer, "find_account", lambda _self: "account")
+    monkeypatch.setattr(main.CertificateIssuer, "use_account", lambda _self, account: used.append(account))
+    issuer = main.CertificateIssuer(main.CA_PROVIDERS[0], main.engine)
+    with main.account_lock(issuer.directory_url):  # as if another request were registering
+        thread = threading.Thread(target=issuer.get_acme_client_and_account)
+        thread.start()
+        thread.join(timeout=2)
+        assert not thread.is_alive(), "a routine issuance waited on the registration lock"
+    assert used == ["account"]
+
+
+def test_registered_account_is_stored_and_found_again(monkeypatch):
+    class Registrar:
+        def new_account(self, _reg_msg):
+            return type("Registration", (), {"uri": "https://ca.example/acct/1"})()
+
+    def connect(self, _directory_url):
+        self.client_acme = Registrar()
+
+    monkeypatch.setattr(main.CertificateIssuer, "connect", connect)
+    issuer = main.CertificateIssuer(main.CA_PROVIDERS[0], main.engine)
+    assert issuer.find_account() is None
+    issuer.register_account()
+    account = issuer.find_account()
+    assert account.account_uri == "https://ca.example/acct/1"
+    assert main.jose.JWK.json_loads(account.jwk.decode("utf8")) == issuer.acc_key
