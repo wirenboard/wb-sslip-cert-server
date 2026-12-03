@@ -29,28 +29,52 @@ Everything is configured through environment variables; a `.env` file next to
 | `ISSUING_TIMEOUT` | `120` | Deadline **per CA attempt**, in seconds |
 | `DB_FILE_NAME` | `database.db` | SQLite file holding the cached ACME accounts and the issued certificates. Relative paths resolve against `/app` in the container |
 | `CERT_REUSE_ENABLED` | `true` | Answer a repeat request with the certificate already issued for it, see below |
-| `CERT_REUSE_MIN_VALIDITY_DAYS` | `60` | How many days a stored certificate must still be valid to be handed out again |
+| `CERT_REUSE_MIN_REMAINING_FRACTION` | `0.5` | Hand a stored certificate out again only while more than this fraction of its lifetime is left |
 | `LOG_LEVEL` | `DEBUG` | Root logger level |
 
 `ACME_URL`, `EAB_KID` and `EAB_HMAC_KEY` are the older names of the three
 `LETSENCRYPT_*` variables and still work.
 
-`ISSUING_TIMEOUT` is per attempt, so the worst case for one request is
-`ISSUING_TIMEOUT × len(CA_ORDER)`. Keep the PLC-side HTTP timeout above that.
+`ISSUING_TIMEOUT` is per attempt, so one issuance takes at most
+`ISSUING_TIMEOUT × len(CA_ORDER)`. A request may wait longer than that: a
+request for a serial whose issuance is already running with a different key
+first waits for that issuance to end (see below). Keep the PLC-side HTTP timeout
+above `ISSUING_TIMEOUT × len(CA_ORDER)`; a PLC that gives up earlier and retries
+is answered from the running issuance or the stored certificate.
 
 ### Repeat requests
 
-Only one request per PLC serial talks to the CAs at a time; another request for
-the same serial waits for it. Two issuances for one name side by side would
-publish different TXT values for the same `_acme-challenge` name, and the CA may
-hand both the same order, so one of them would fail.
+At most one issuance per PLC serial runs at a time. Two issuances for one name
+side by side would publish different TXT values for the same `_acme-challenge`
+name, and the CA may hand both the same order, so they would break each other.
+
+* A request with the same key and names as the running issuance joins it and
+  gets its result, a failure included. A PLC that retries during a CA outage
+  therefore doesn't start one CA attempt per retry.
+* A request with a different key waits until the running issuance has ended,
+  then starts its own.
+* The issuance is not tied to the request that started it: it finishes, and its
+  certificate is stored, even if the PLC has disconnected.
+
+This bookkeeping lives in the process. **Run the service as a single worker in a
+single container**; with several, each keeps its own and overlapping issuances
+come back.
 
 Every issued certificate is stored with a fingerprint of the CSR's public key
 and names. A request with the same fingerprint gets the stored certificate back,
-without contacting a CA, while it is valid for at least
-`CERT_REUSE_MIN_VALIDITY_DAYS` more days. A PLC that retries after a timeout, or
-re-requests on a timer, then costs no CA quota (Let's Encrypt allows 5 identical
-certificates per week). A request with a new key always gets a new certificate.
+without contacting a CA, while more than `CERT_REUSE_MIN_REMAINING_FRACTION` of
+its lifetime is left (by default: during the first half). A PLC that retries
+after a timeout, or re-requests on a timer, then costs no CA quota (Let's
+Encrypt allows 5 identical certificates per week). A request with a new key
+always gets a new certificate.
+
+To make PLCs get fresh certificates — after a CA revoked certificates, or after
+`CA_ORDER` was changed away from a CA — either set `CERT_REUSE_ENABLED=false`
+for a while, or delete the stored ones from the database, all of them or by CA:
+
+```
+sqlite3 db/database.db "DELETE FROM issuedcertificate WHERE ca_name = 'zerossl';"
+```
 
 ### The DNS-01 side
 
@@ -114,7 +138,7 @@ services:
     depends_on:
       - wildcard-dns
     volumes:
-      # ACME accounts live here — see "Persist the database" below
+      # ACME accounts and issued certificates live here — see "Persist the database" below
       - cert-server-db:/app/data
     environment:
       # --- required ---
@@ -198,7 +222,8 @@ and the issued certificates.
 Left on the container filesystem it is lost whenever the container is recreated,
 and the service then registers a brand-new ACME account on the next request —
 which walks straight into the CA's new-account rate limits after a few deploys.
-Keep it on a volume, as above.
+It also forgets the issued certificates, so every PLC's next repeat request is
+issued anew and costs CA quota. Keep it on a volume, as above.
 
 ## Tests
 
