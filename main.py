@@ -23,7 +23,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import AliasChoices
 from pydantic import Field as PydanticField
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlmodel import Field, Session, SQLModel, create_engine, select
+from sqlmodel import Field, Session, SQLModel, create_engine, delete, select
 
 display_obj.set_display(display_obj.FileDisplay(sys.stdout, False))
 
@@ -287,12 +287,11 @@ def store_certificate(wb_serial: str, fingerprint: str, ca_name: str, fullchain_
     leaf = x509.load_pem_x509_certificate(fullchain_pem.encode("utf8"))
     now = utcnow()
     with Session(engine) as session:
-        for expired in session.exec(
-            select(IssuedCertificate)
+        session.exec(
+            delete(IssuedCertificate)
             .where(IssuedCertificate.wb_serial == wb_serial)
             .where(IssuedCertificate.not_after <= now)
-        ):
-            session.delete(expired)
+        )
         session.add(
             IssuedCertificate(
                 wb_serial=wb_serial,
@@ -506,8 +505,8 @@ class CertificateIssuer:
                     )
 
                     data = {"domain": validation_name.lower() + ".", "txt": validation}
-                    # Our DNS server for ACME challenges is typically run on the same machine,
-                    # so we don't really need async http here
+                    # The DNS helper runs next to us, so a plain blocking POST in a worker
+                    # thread is enough; no async HTTP client is needed.
                     try:
                         authenticator_response = await run_blocking(
                             requests.post, settings.dns_auth_url, data=json.dumps(data), timeout=10
@@ -551,6 +550,16 @@ class CertificateIssuer:
             raise errors.ValidationError(failed)
         return orderr.update(authorizations=responses)
 
+    async def fetch_order(self, orderr: messages.OrderResource) -> messages.Order:
+        """Fetch the order's current state from the CA; raise if the CA marked it invalid."""
+        response = await run_blocking(self.client_acme._post_as_get, orderr.uri)
+        body = messages.Order.from_json(response.json())
+        if body.status == messages.STATUS_INVALID:
+            if body.error is not None:
+                raise errors.IssuanceError(body.error)
+            raise errors.Error("The order became invalid. No further information was provided by the server.")
+        return body
+
     async def wait_for_order_ready(
         self, orderr: messages.OrderResource, deadline: datetime.datetime
     ) -> messages.OrderResource:
@@ -563,14 +572,7 @@ class CertificateIssuer:
         it is 'ready' gives orderNotReady in both cases.
         """
         while datetime.datetime.now() < deadline:
-            response = await run_blocking(self.client_acme._post_as_get, orderr.uri)
-            body = messages.Order.from_json(response.json())
-            if body.status == messages.STATUS_INVALID:
-                if body.error is not None:
-                    raise errors.IssuanceError(body.error)
-                raise errors.Error(
-                    "The order became invalid. No further information was provided by the server."
-                )
+            body = await self.fetch_order(orderr)
             if body.status != messages.STATUS_PENDING:
                 return orderr.update(body=body)
             await asyncio.sleep(1)
@@ -593,14 +595,7 @@ class CertificateIssuer:
 
         while datetime.datetime.now() < deadline:
             await asyncio.sleep(1)
-            response = await run_blocking(self.client_acme._post_as_get, orderr.uri)
-            body = messages.Order.from_json(response.json())
-            if body.status == messages.STATUS_INVALID:
-                if body.error is not None:
-                    raise errors.IssuanceError(body.error)
-                raise errors.Error(
-                    "The certificate order failed. No further information was provided by the server."
-                )
+            body = await self.fetch_order(orderr)
             if body.status == messages.STATUS_VALID and body.certificate is not None:
                 certificate_response = await run_blocking(self.client_acme._post_as_get, body.certificate)
                 orderr = orderr.update(body=body, fullchain_pem=certificate_response.text)
