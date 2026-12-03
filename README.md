@@ -69,16 +69,21 @@ Encrypt allows 5 identical certificates per week). A request with a new key
 always gets a new certificate.
 
 To make PLCs get fresh certificates — after a CA revoked certificates, or after
-`CA_ORDER` was changed away from a CA — either set `CERT_REUSE_ENABLED=false`
-for a while, or delete the stored ones from the database file `DB_FILE_NAME`
-points at, all of them or by CA. The image has no `sqlite3`, so run it on the
-host against the file on the volume; the service may keep running. With the
-compose example below that is the `cert-server-db` volume's `database.db`; in
-the infra deployment it is `acme/db/database.db` next to the compose file:
+`CA_ORDER` was changed away from a CA — delete the stored ones from the database
+file `DB_FILE_NAME` points at, all of them or by CA. The image has no `sqlite3`,
+so run it on the host against the file on the volume; the service may keep
+running. With the compose example below that is the `cert-server-db` volume's
+`database.db`; in the infra deployment it is `acme/db/database.db` next to the
+compose file:
 
 ```
 sqlite3 acme/db/database.db "DELETE FROM issuedcertificate WHERE ca_name = 'zerossl';"
 ```
+
+`CERT_REUSE_ENABLED=false` is no substitute: it invalidates nothing. It only
+makes requests that arrive while it is set get a new certificate — PLCs that
+don't ask in that window get the stored one again once reuse is back on — and
+meanwhile every repeat request costs CA quota again.
 
 ### The DNS-01 side
 
