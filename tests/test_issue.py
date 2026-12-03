@@ -211,3 +211,32 @@ def test_validate_challenges_skips_non_pending_authorizations(monkeypatch):
 
 async def _no_sleep(_seconds):
     return None
+
+
+def test_malformed_request_is_logged(caplog):
+    from fastapi.testclient import TestClient  # pylint: disable=import-outside-toplevel
+
+    with TestClient(main.app) as test_client:
+        response = test_client.post(
+            "/api/v1/issue",
+            headers={"x-forwarded-tls-client-cert-info": CLIENT_CERT_INFO},
+            data={"not_csr": "x"},
+        )
+    assert response.status_code == 422
+    assert f"wirenboard-{SERIAL.upper()}" in caplog.text
+    assert "csr" in caplog.text
+
+
+def test_mismatched_serial_is_logged(caplog):
+    csr = make_csr(make_key(), names=("*.other123.ip.example.com",))
+    with pytest.raises(main.HTTPException):
+        asyncio.run(issue(csr))
+    assert "Rejected the CSR from wirenboard-ABC12345" in caplog.text
+    assert "other123" in caplog.text
+
+
+def test_garbage_csr_is_rejected_with_422(caplog):
+    with pytest.raises(main.HTTPException) as excinfo:
+        asyncio.run(issue(b"not a csr"))
+    assert excinfo.value.status_code == 422
+    assert "unparsable CSR" in caplog.text

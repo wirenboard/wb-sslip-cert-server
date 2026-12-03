@@ -17,7 +17,9 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from fastapi import FastAPI, File, Header, HTTPException
+from fastapi import FastAPI, File, Header, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from pydantic import AliasChoices
 from pydantic import Field as PydanticField
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -580,21 +582,39 @@ def on_startup():
     create_db_and_tables()
 
 
+def parse_cn(cert_info: str) -> str:
+    """Parse the subject CN from the x-forwarded header."""
+    # FIXME: Traefik wraps CNs with the Subject="%" and encodes them in URL format,
+    # could not find proper way to parse it
+    pat = re.compile("Subject%3D%22CN%3Dwirenboard-(.*?)%22")
+    match = pat.search(cert_info)
+    if match:
+        return "wirenboard-" + match.group(1)
+    return ""
+
+
+@app.exception_handler(RequestValidationError)
+async def log_malformed_request(request: Request, exc: RequestValidationError):
+    """Log why FastAPI rejected a request before it reached issue_cert().
+
+    Without this a missing form field or header shows up only as a bare 422 in the
+    access log, with nothing to say which PLC sent it or what was wrong.
+    """
+    cert_info = request.headers.get("x-forwarded-tls-client-cert-info")
+    logging.warning(
+        "Rejected a malformed request from %s: content-type=%r content-length=%r errors=%s",
+        parse_cn(cert_info) if cert_info else "<no client certificate info>",
+        request.headers.get("content-type"),
+        request.headers.get("content-length"),
+        [{"loc": e.get("loc"), "type": e.get("type"), "msg": e.get("msg")} for e in exc.errors()],
+    )
+    return await request_validation_exception_handler(request, exc)
+
+
 @app.post("/api/v1/issue")
 async def issue_cert(
     csr: Annotated[bytes, File()], x_forwarded_tls_client_cert_info: Annotated[str, Header()]
 ):
-
-    def parse_cn(input: str) -> str:
-        """Parse the subject CN from the x-forwarded header."""
-        # FIXME: Traefik wraps CNs with the Subject="%" and encodes them in URL format,
-        # could not find proper way to parse it
-        pat = re.compile("Subject%3D%22CN%3Dwirenboard-(.*?)%22")
-        match = pat.search(input)
-        if match:
-            return "wirenboard-" + match.group(1)
-        return ""
-
     logging.debug("Got CSR: %s", csr.decode("utf8"))
     logging.debug("Got x_cert_subject_dn: %s", x_forwarded_tls_client_cert_info)
     try:
@@ -606,13 +626,21 @@ async def issue_cert(
 
     match = re.fullmatch(r"wirenboard-([A-Za-z0-9]+)", cn)
     if not match:
+        logging.warning("Rejected a request with an invalid CN %r", cn)
         raise HTTPException(status_code=422, detail="Invalid CN format")
     wb_serial = match.group(1).lower()
     logging.debug("Extracted wb serial from CN: %s", wb_serial)
 
     allowed_domains = [f"*.{wb_serial}.{settings.domain_suffix}", f"{wb_serial}.{settings.domain_suffix}"]
 
-    validate_csr(csr, allowed_domains)
+    try:
+        validate_csr(csr, allowed_domains)
+    except HTTPException as exc:
+        logging.warning("Rejected the CSR from %s: %s", cn, exc.detail)
+        raise
+    except ValueError as exc:
+        logging.warning("Rejected an unparsable CSR from %s: %s", cn, exc)
+        raise HTTPException(status_code=422, detail="Invalid CSR") from exc
     fingerprint = request_fingerprint(csr)
 
     async with serial_lock(wb_serial):
