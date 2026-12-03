@@ -27,7 +27,9 @@ Everything is configured through environment variables; a `.env` file next to
 | `DNS_AUTH_URL` | `http://localhost:8080/update` | Where to publish the DNS-01 TXT record |
 | `DNS_AUTH_PROPAGATION_DELAY` | `5` | Seconds to wait after publishing the record before telling the CA to check it |
 | `ISSUING_TIMEOUT` | `120` | Deadline **per CA attempt**, in seconds |
-| `DB_FILE_NAME` | `database.db` | SQLite file holding the cached ACME accounts. Relative paths resolve against `/app` in the container |
+| `DB_FILE_NAME` | `database.db` | SQLite file holding the cached ACME accounts and the issued certificates. Relative paths resolve against `/app` in the container |
+| `CERT_REUSE_ENABLED` | `true` | Answer a repeat request with the certificate already issued for it, see below |
+| `CERT_REUSE_MIN_VALIDITY_DAYS` | `60` | How many days a stored certificate must still be valid to be handed out again |
 | `LOG_LEVEL` | `DEBUG` | Root logger level |
 
 `ACME_URL`, `EAB_KID` and `EAB_HMAC_KEY` are the older names of the three
@@ -35,6 +37,20 @@ Everything is configured through environment variables; a `.env` file next to
 
 `ISSUING_TIMEOUT` is per attempt, so the worst case for one request is
 `ISSUING_TIMEOUT × len(CA_ORDER)`. Keep the PLC-side HTTP timeout above that.
+
+### Repeat requests
+
+Only one request per PLC serial talks to the CAs at a time; another request for
+the same serial waits for it. Two issuances for one name side by side would
+publish different TXT values for the same `_acme-challenge` name, and the CA may
+hand both the same order, so one of them would fail.
+
+Every issued certificate is stored with a fingerprint of the CSR's public key
+and names. A request with the same fingerprint gets the stored certificate back,
+without contacting a CA, while it is valid for at least
+`CERT_REUSE_MIN_VALIDITY_DAYS` more days. A PLC that retries after a timeout, or
+re-requests on a timer, then costs no CA quota (Let's Encrypt allows 5 identical
+certificates per week). A request with a new key always gets a new certificate.
 
 ### The DNS-01 side
 
@@ -177,8 +193,16 @@ port 8000. Do not publish it with `ports:`.
 
 ### Persist the database
 
-`DB_FILE_NAME` points at the SQLite file caching the registered ACME accounts.
+`DB_FILE_NAME` points at the SQLite file caching the registered ACME accounts
+and the issued certificates.
 Left on the container filesystem it is lost whenever the container is recreated,
 and the service then registers a brand-new ACME account on the next request —
 which walks straight into the CA's new-account rate limits after a few deploys.
 Keep it on a volume, as above.
+
+## Tests
+
+```
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
