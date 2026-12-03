@@ -67,11 +67,13 @@ class Settings(BaseSettings):
     domain_suffix: str
 
     # A repeat request for the same key and names is answered with the certificate already
-    # issued for it, as long as that one still has this many days of validity left. PLCs
-    # that re-request (on a timer, or after a client-side timeout) then cost no CA quota:
-    # Let's Encrypt allows only 5 identical certificates a week.
+    # issued for it, as long as more than this fraction of that certificate's lifetime is
+    # left (0.5: during the first half). PLCs that re-request (on a timer, or after a
+    # client-side timeout) then cost no CA quota: Let's Encrypt allows only 5 identical
+    # certificates a week. A fraction rather than a number of days keeps working when CAs
+    # shorten certificate lifetimes.
     cert_reuse_enabled: bool = True
-    cert_reuse_min_validity_days: int = 60
+    cert_reuse_min_remaining_fraction: float = 0.5
 
     model_config = SettingsConfigDict(env_file=".env")
 
@@ -221,6 +223,7 @@ class IssuedCertificate(SQLModel, table=True):
     request_fingerprint: str = Field(index=True)
     ca_name: str = Field()
     fullchain_pem: str = Field()
+    not_before: datetime.datetime = Field()  # naive UTC
     not_after: datetime.datetime = Field()  # naive UTC
     issued_at: datetime.datetime = Field()  # naive UTC
 
@@ -245,22 +248,34 @@ def request_fingerprint(csr_pem: bytes) -> str:
 
 
 def find_reusable_certificate(wb_serial: str, fingerprint: str) -> IssuedCertificate | None:
+    """The stored certificate for this serial and fingerprint that may be handed out again."""
     if not settings.cert_reuse_enabled:
         return None
-    valid_until = utcnow() + datetime.timedelta(days=settings.cert_reuse_min_validity_days)
+    now = utcnow()
     with Session(engine) as session:
-        return session.exec(
+        candidates = session.exec(
             select(IssuedCertificate)
             .where(IssuedCertificate.wb_serial == wb_serial)
             .where(IssuedCertificate.request_fingerprint == fingerprint)
-            .where(IssuedCertificate.not_after > valid_until)
+            .where(IssuedCertificate.not_after > now)
             .order_by(IssuedCertificate.not_after.desc())  # pylint: disable=no-member
-        ).first()
+        ).all()
+    for cert in candidates:
+        lifetime = cert.not_after - cert.not_before
+        if cert.not_after - now > lifetime * settings.cert_reuse_min_remaining_fraction:
+            return cert
+    if candidates:
+        logging.info(
+            "Not reusing the certificate for %s valid until %s: too little of its lifetime left",
+            wb_serial,
+            candidates[0].not_after,
+        )
+    return None
 
 
 def store_certificate(wb_serial: str, fingerprint: str, ca_name: str, fullchain_pem: str) -> None:
     """Remember an issued certificate and drop the serial's expired ones."""
-    not_after = x509.load_pem_x509_certificate(fullchain_pem.encode("utf8")).not_valid_after_utc
+    leaf = x509.load_pem_x509_certificate(fullchain_pem.encode("utf8"))
     now = utcnow()
     with Session(engine) as session:
         for expired in session.exec(
@@ -275,7 +290,8 @@ def store_certificate(wb_serial: str, fingerprint: str, ca_name: str, fullchain_
                 request_fingerprint=fingerprint,
                 ca_name=ca_name,
                 fullchain_pem=fullchain_pem,
-                not_after=not_after.replace(tzinfo=None),
+                not_before=leaf.not_valid_before_utc.replace(tzinfo=None),
+                not_after=leaf.not_valid_after_utc.replace(tzinfo=None),
                 issued_at=now,
             )
         )

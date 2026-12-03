@@ -184,14 +184,16 @@ def test_new_key_gets_new_certificate(fake_ca):
     assert calls == [SERIAL, SERIAL]
 
 
-def test_certificate_close_to_expiry_is_not_reused():
+@pytest.mark.parametrize(
+    "lifetime_days, days_left, reused",
+    [(90, 80, True), (90, 46, True), (90, 44, False), (45, 30, True), (45, 20, False), (90, -1, False)],
+)
+def test_certificate_is_reused_during_the_first_half_of_its_lifetime(lifetime_days, days_left, reused):
     key = make_key()
     fingerprint = main.request_fingerprint(make_csr(key))
-    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key.public_key(), days_left=30))
-    assert main.find_reusable_certificate(SERIAL, fingerprint) is None
-
-    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key.public_key(), days_left=80))
-    assert main.find_reusable_certificate(SERIAL, fingerprint) is not None
+    chain = make_chain(key.public_key(), days_left=days_left, lifetime_days=lifetime_days)
+    main.store_certificate(SERIAL, fingerprint, "fakeca", chain)
+    assert (main.find_reusable_certificate(SERIAL, fingerprint) is not None) is reused
     assert main.find_reusable_certificate("otherserial", fingerprint) is None
 
 
