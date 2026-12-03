@@ -153,6 +153,30 @@ def test_request_with_another_key_waits_for_the_running_issuance(monkeypatch):
     assert first != second
 
 
+def test_request_with_another_key_is_not_failed_by_the_running_issuance(monkeypatch):
+    calls = []
+
+    async def issue_through_cas(csr, wb_serial):
+        calls.append(wb_serial)
+        await asyncio.sleep(0.2)
+        if len(calls) == 1:
+            raise main.HTTPException(status_code=502, detail="all CAs failed")
+        return "fakeca", make_chain(csr_public_key(csr), days_left=90)
+
+    monkeypatch.setattr(main, "issue_through_cas", issue_through_cas)
+    second_csr = make_csr(make_key())
+
+    async def run():
+        return await asyncio.gather(issue(make_csr(make_key())), issue(second_csr), return_exceptions=True)
+
+    first, second = asyncio.run(run())
+    assert isinstance(first, main.HTTPException)
+    assert x509.load_pem_x509_certificate(second["fullchain_pem"].encode()).public_key() == csr_public_key(
+        second_csr
+    )
+    assert calls == [SERIAL, SERIAL]
+
+
 def test_issuance_finishes_when_the_client_goes_away(fake_ca):
     calls = fake_ca
     key = make_key()
@@ -178,15 +202,6 @@ def test_repeat_request_reuses_certificate(fake_ca):
     second = asyncio.run(issue(csr))
     assert calls == [SERIAL]
     assert first == second
-
-
-def test_new_key_gets_new_certificate(fake_ca):
-    calls = fake_ca
-    for _ in range(2):
-        key = make_key()
-        csr = make_csr(key)
-        asyncio.run(issue(csr))
-    assert calls == [SERIAL, SERIAL]
 
 
 @pytest.mark.parametrize(
@@ -312,6 +327,21 @@ def test_sign_finalizes_only_ready_orders(new_order_status, statuses, finalized,
     assert sign_with(client, make_csr(key), monkeypatch) == chain
     assert client.finalized == finalized
     assert not client.statuses, "every order state should have been polled"
+
+
+def test_sign_reports_an_order_rejected_during_finalization(monkeypatch):
+    client = FakeAcmeClient([], new_order_status="ready")
+    rejected = {
+        "status": "invalid",
+        "identifiers": [],
+        "authorizations": [],
+        "error": {"type": "urn:ietf:params:acme:error:badCSR", "detail": "key too weak"},
+    }
+    client._post_as_get = lambda _url: FakeResponse(rejected)
+    with pytest.raises(main.CaAttemptError) as excinfo:
+        sign_with(client, make_csr(make_key()), monkeypatch)
+    assert client.finalized == 1
+    assert isinstance(excinfo.value.__cause__, main.errors.IssuanceError)
 
 
 def test_sign_fails_on_an_order_in_an_unexpected_state(monkeypatch):
