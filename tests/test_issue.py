@@ -1,14 +1,16 @@
 import asyncio
 import datetime
+import json
 import threading
 import time
 
 import pytest
-from acme import messages
+from acme import challenges, messages
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from fastapi.testclient import TestClient
 from sqlmodel import Session, delete
 
 import main
@@ -324,20 +326,115 @@ def test_sign_rejects_a_certificate_for_another_key(monkeypatch):
         sign_with(client, make_csr(make_key()), monkeypatch)
 
 
-def test_validate_challenges_skips_non_pending_authorizations(monkeypatch):
-    def fail_post(*_args, **_kwargs):
-        raise AssertionError("no TXT record should be published for a valid authorization")
-
-    monkeypatch.setattr(main.requests, "post", fail_post)
-    authz = messages.AuthorizationResource(
-        uri="https://ca.example/authz/1",
+def authorization(status, serial=SERIAL):
+    return messages.AuthorizationResource(
+        uri=f"https://ca.example/authz/{serial}/{status}",
         body=messages.Authorization(
-            identifier=messages.Identifier(typ=messages.IDENTIFIER_FQDN, value=f"{SERIAL}.ip.example.com"),
-            status=messages.STATUS_VALID,
-            challenges=[],
+            identifier=messages.Identifier(typ=messages.IDENTIFIER_FQDN, value=f"{serial}.ip.example.com"),
+            status=messages.Status.from_json(status),
+            challenges=[
+                messages.ChallengeBody(
+                    chall=challenges.DNS01(token=status.encode() * 8),
+                    status=messages.Status.from_json(status),
+                    uri=f"https://ca.example/chall/{serial}/{status}",
+                )
+            ],
         ),
     )
-    asyncio.run(make_issuer(FakeAcmeClient([])).validate_challenges(order_resource([authz]), deadline()))
+
+
+class ChallengeClient:
+    def __init__(self):
+        self.net = type("Net", (), {"key": main.CertificateIssuer.create_account_key(None)})()
+        self.answered = []
+
+    def answer_challenge(self, challb, _response):
+        self.answered.append(challb.uri)
+
+
+def test_validate_challenges_publishes_only_pending_authorizations(monkeypatch):
+    published = []
+
+    def fake_post(_url, data, timeout):  # pylint: disable=unused-argument
+        published.append(json.loads(data)["domain"])
+        return type("Response", (), {"status_code": 200, "text": ""})()
+
+    monkeypatch.setattr(main.requests, "post", fake_post)
+    monkeypatch.setattr(main.asyncio, "sleep", _no_sleep)
+    client = ChallengeClient()
+    orderr = order_resource([authorization("valid"), authorization("pending", serial="other123")])
+    asyncio.run(make_issuer(client).validate_challenges(orderr, deadline()))
+    assert published == ["_acme-challenge.other123.ip.example.com."]
+    assert client.answered == ["https://ca.example/chall/other123/pending"]
+
+
+def test_wait_for_order_ready_raises_the_ca_error(monkeypatch):
+    monkeypatch.setattr(main.asyncio, "sleep", _no_sleep)
+    client = FakeAcmeClient([])
+    client._post_as_get = lambda _url: FakeResponse(
+        {
+            "status": "invalid",
+            "identifiers": [],
+            "authorizations": [],
+            "error": {"type": "urn:ietf:params:acme:error:unauthorized", "detail": "bad TXT"},
+        }
+    )
+    with pytest.raises(main.errors.IssuanceError) as excinfo:
+        asyncio.run(make_issuer(client).wait_for_order_ready(order_resource(), deadline()))
+    assert "bad TXT" in str(excinfo.value.error)
+
+
+def test_wait_for_order_ready_gives_up_at_the_deadline(monkeypatch):
+    monkeypatch.setattr(main.asyncio, "sleep", _no_sleep)
+    client = FakeAcmeClient(["pending"] * 1000)
+    with pytest.raises(main.errors.TimeoutError):
+        asyncio.run(make_issuer(client).wait_for_order_ready(order_resource(), deadline(0.05)))
+
+
+def test_certificate_is_returned_when_storing_it_fails(fake_ca, monkeypatch, caplog):
+    def broken_store(*_args):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(main, "store_certificate", broken_store)
+    csr = make_csr(make_key())
+    result = asyncio.run(issue(csr))
+    assert x509.load_pem_x509_certificate(result["fullchain_pem"].encode()).public_key() == csr_public_key(
+        csr
+    )
+    assert "Failed to store the certificate for abc12345" in caplog.text
+
+
+def test_storing_drops_only_the_serials_expired_certificates():
+    def stored():
+        with Session(main.engine) as session:
+            return sorted(
+                (c.wb_serial, c.ca_name) for c in session.exec(main.select(main.IssuedCertificate)).all()
+            )
+
+    key = make_key()
+    fingerprint = main.request_fingerprint(make_csr(key))
+    with Session(main.engine) as session:
+        for serial, ca_name, days_left in [
+            (SERIAL, "expired", -1),
+            (SERIAL, "valid", 50),
+            ("otherserial", "expired-other", -1),
+        ]:
+            now = main.utcnow()
+            session.add(
+                main.IssuedCertificate(
+                    wb_serial=serial,
+                    request_fingerprint=fingerprint,
+                    ca_name=ca_name,
+                    fullchain_pem="",
+                    not_before=now - datetime.timedelta(days=90),
+                    not_after=now + datetime.timedelta(days=days_left),
+                    issued_at=now - datetime.timedelta(days=60),
+                )
+            )
+        session.commit()
+
+    main.store_certificate(SERIAL, fingerprint, "new", make_chain(key.public_key(), days_left=90))
+    assert stored() == [(SERIAL, "new"), (SERIAL, "valid"), ("otherserial", "expired-other")]
 
 
 async def _no_sleep(_seconds):
@@ -345,8 +442,6 @@ async def _no_sleep(_seconds):
 
 
 def test_malformed_request_is_logged(caplog):
-    from fastapi.testclient import TestClient  # pylint: disable=import-outside-toplevel
-
     with TestClient(main.app) as test_client:
         response = test_client.post(
             "/api/v1/issue",
