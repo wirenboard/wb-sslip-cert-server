@@ -342,12 +342,15 @@ class CertificateIssuer:
 
             # First, initialize the account key, client network instance and the directory
             if account_db_entry is None:
+                # Never log the account key or the stored row: they hold the account's private
+                # key and the CA's EAB HMAC key.
                 self.acc_key = self.create_account_key()
-                logging.debug("No account_db_entry found, new acc_key: %s", self.acc_key)
+                logging.info(
+                    "No %s account for %s yet, registering a new one", self.provider_name, self.email
+                )
                 directory_url = self.directory_url
             else:
-                logging.debug("Found account_db_entry = %s", account_db_entry)
-                logging.debug("acc_key = %s", account_db_entry.jwk)
+                logging.debug("Using %s account %s", self.provider_name, account_db_entry.account_uri)
                 self.acc_key = jose.JWK.json_loads(account_db_entry.jwk.decode("utf8"))
                 directory_url = account_db_entry.directory_url
 
