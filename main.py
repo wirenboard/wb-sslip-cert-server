@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import datetime
+import hashlib
 import json
 import logging
 import re
@@ -14,6 +16,7 @@ from certbot._internal.display import obj as display_obj
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi import FastAPI, File, Header, HTTPException
 from pydantic import AliasChoices
 from pydantic import Field as PydanticField
@@ -61,6 +64,13 @@ class Settings(BaseSettings):
     log_level: str = "DEBUG"
     issuing_timeout: int = 120
     domain_suffix: str
+
+    # A repeat request for the same key and names is answered with the certificate already
+    # issued for it, as long as that one still has this many days of validity left. PLCs
+    # that re-request (on a timer, or after a client-side timeout) then cost no CA quota:
+    # Let's Encrypt allows only 5 identical certificates a week.
+    cert_reuse_enabled: bool = True
+    cert_reuse_min_validity_days: int = 60
 
     model_config = SettingsConfigDict(env_file=".env")
 
@@ -199,6 +209,102 @@ class CertbotBackendAccount(SQLModel, table=True):
 
     jwk: bytes = Field()  # PEM encoded account key
     account_uri: str = Field()  # it will allow us to save one API call to get account info
+
+
+class IssuedCertificate(SQLModel, table=True):
+    """A certificate handed out to a PLC, kept so a repeat request can get it back."""
+
+    id: int | None = Field(primary_key=True, default=None)
+    wb_serial: str = Field(index=True)
+    # sha256 over the CSR's public key and its requested names, see request_fingerprint()
+    request_fingerprint: str = Field(index=True)
+    ca_name: str = Field()
+    fullchain_pem: str = Field()
+    not_after: datetime.datetime = Field()  # naive UTC
+    issued_at: datetime.datetime = Field()  # naive UTC
+
+
+def utcnow() -> datetime.datetime:
+    """Current time as naive UTC, the form SQLite stores and returns."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def request_fingerprint(csr_pem: bytes) -> str:
+    """Identify what a CSR asks for: its public key and its (lower-cased) names.
+
+    Two CSRs with the same fingerprint can be answered with the same certificate,
+    whatever else differs between them (subject order, signature, extensions).
+    """
+    csr = x509.load_pem_x509_csr(csr_pem)
+    digest = hashlib.sha256(csr.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo))
+    dns_names, _ = extract_identifiers(csr_pem)
+    for name in sorted(set(dns_names)):
+        digest.update(b"\0" + name.encode("utf8"))
+    return digest.hexdigest()
+
+
+def find_reusable_certificate(wb_serial: str, fingerprint: str) -> IssuedCertificate | None:
+    if not settings.cert_reuse_enabled:
+        return None
+    valid_until = utcnow() + datetime.timedelta(days=settings.cert_reuse_min_validity_days)
+    with Session(engine) as session:
+        return session.exec(
+            select(IssuedCertificate)
+            .where(IssuedCertificate.wb_serial == wb_serial)
+            .where(IssuedCertificate.request_fingerprint == fingerprint)
+            .where(IssuedCertificate.not_after > valid_until)
+            .order_by(IssuedCertificate.not_after.desc())  # pylint: disable=no-member
+        ).first()
+
+
+def store_certificate(wb_serial: str, fingerprint: str, ca_name: str, fullchain_pem: str) -> None:
+    """Remember an issued certificate and drop the serial's expired ones."""
+    not_after = x509.load_pem_x509_certificate(fullchain_pem.encode("utf8")).not_valid_after_utc
+    now = utcnow()
+    with Session(engine) as session:
+        for expired in session.exec(
+            select(IssuedCertificate)
+            .where(IssuedCertificate.wb_serial == wb_serial)
+            .where(IssuedCertificate.not_after <= now)
+        ):
+            session.delete(expired)
+        session.add(
+            IssuedCertificate(
+                wb_serial=wb_serial,
+                request_fingerprint=fingerprint,
+                ca_name=ca_name,
+                fullchain_pem=fullchain_pem,
+                not_after=not_after.replace(tzinfo=None),
+                issued_at=now,
+            )
+        )
+        session.commit()
+
+
+_serial_locks: dict[str, asyncio.Lock] = {}
+_serial_lock_users: dict[str, int] = {}
+
+
+@contextlib.asynccontextmanager
+async def serial_lock(wb_serial: str):
+    """Let only one request per PLC serial talk to the CAs at a time.
+
+    A PLC that times out and retries while its first request is still running would
+    otherwise run two issuances for the same name side by side: both publish a TXT
+    value for the same _acme-challenge name (the second overwrites the first, so its
+    validation fails), and the CA may hand both the same order. The retry waits here
+    instead, and then normally finds the first request's certificate in the database.
+    """
+    lock = _serial_locks.setdefault(wb_serial, asyncio.Lock())
+    _serial_lock_users[wb_serial] = _serial_lock_users.get(wb_serial, 0) + 1
+    try:
+        async with lock:
+            yield
+    finally:
+        _serial_lock_users[wb_serial] -= 1
+        if not _serial_lock_users[wb_serial]:
+            del _serial_lock_users[wb_serial]
+            del _serial_locks[wb_serial]
 
 
 class CertificateIssuer:
@@ -507,9 +613,37 @@ async def issue_cert(
     allowed_domains = [f"*.{wb_serial}.{settings.domain_suffix}", f"{wb_serial}.{settings.domain_suffix}"]
 
     validate_csr(csr, allowed_domains)
+    fingerprint = request_fingerprint(csr)
 
-    # Try the configured CAs in order, so that an outage or a rate limit at the
-    # primary CA does not take certificate issuance down with it.
+    async with serial_lock(wb_serial):
+        reusable = await run_blocking(find_reusable_certificate, wb_serial, fingerprint)
+        if reusable is not None:
+            logging.info(
+                "Reusing the certificate issued for %s by %s at %s, valid until %s",
+                wb_serial,
+                reusable.ca_name,
+                reusable.issued_at,
+                reusable.not_after,
+            )
+            return {"fullchain_pem": reusable.fullchain_pem}
+
+        ca_name, fullchain_pem = await issue_through_cas(csr, wb_serial)
+
+        try:
+            await run_blocking(store_certificate, wb_serial, fingerprint, ca_name, fullchain_pem)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # The PLC has its certificate either way; only a later repeat request loses out.
+            logging.error("Failed to store the certificate for %s", wb_serial, exc_info=exc)
+
+    return {"fullchain_pem": fullchain_pem}
+
+
+async def issue_through_cas(csr: bytes, wb_serial: str) -> tuple[str, str]:
+    """Issue a certificate, trying the configured CAs in order.
+
+    An outage or a rate limit at the primary CA then does not take certificate
+    issuance down with it. Returns the name of the CA that issued and the chain.
+    """
     last_error = None
     for provider in CA_PROVIDERS:
         logging.info("Requesting a certificate for %s from %s", wb_serial, provider.name)
@@ -528,7 +662,7 @@ async def issue_cert(
 
         logging.info("Got a certificate for %s from %s", wb_serial, provider.name)
         logging.debug("resulting cert chain %s", fullchain_pem)
-        return {"fullchain_pem": fullchain_pem}
+        return provider.name, fullchain_pem
 
     raise HTTPException(
         status_code=502,
