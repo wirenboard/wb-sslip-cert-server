@@ -1,5 +1,7 @@
 import asyncio
 import datetime
+import threading
+import time
 
 import pytest
 from acme import messages
@@ -369,3 +371,23 @@ def test_garbage_csr_is_rejected_with_422(caplog):
         asyncio.run(issue(b"not a csr"))
     assert excinfo.value.status_code == 422
     assert "unparsable CSR" in caplog.text
+
+
+def test_account_lookup_and_registration_run_one_at_a_time_per_ca(monkeypatch):
+    active, overlaps = [], []
+
+    def lookup_or_register(_self):
+        active.append(1)
+        if len(active) > 1:
+            overlaps.append(len(active))
+        time.sleep(0.05)
+        active.pop()
+
+    monkeypatch.setattr(main.CertificateIssuer, "_get_acme_client_and_account", lookup_or_register)
+    issuers = [main.CertificateIssuer(main.CA_PROVIDERS[0], main.engine) for _ in range(4)]
+    threads = [threading.Thread(target=issuer.get_acme_client_and_account) for issuer in issuers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not overlaps

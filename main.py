@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -373,6 +374,17 @@ async def reuse_or_issue(csr: bytes, wb_serial: str, fingerprint: str) -> str:
     return fullchain_pem
 
 
+# One lock per ACME directory, so that two requests arriving together on a fresh
+# database (or after new EAB credentials) don't both register an account at the CA.
+_account_locks: dict[str, threading.Lock] = {}
+_account_locks_guard = threading.Lock()
+
+
+def account_lock(directory_url: str) -> threading.Lock:
+    with _account_locks_guard:
+        return _account_locks.setdefault(directory_url, threading.Lock())
+
+
 class CertificateIssuer:
     def __init__(self, provider: AcmeProvider, engine):
         self.engine = engine
@@ -394,6 +406,11 @@ class CertificateIssuer:
         )
 
     def get_acme_client_and_account(self):
+        # Runs in a worker thread: look the account up and register it under a lock.
+        with account_lock(self.directory_url):
+            self._get_acme_client_and_account()
+
+    def _get_acme_client_and_account(self):
         # Register account and accept TOS
         with Session(self.engine) as session:
             account_db_entry = session.exec(
