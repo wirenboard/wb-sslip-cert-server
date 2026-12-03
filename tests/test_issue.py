@@ -4,14 +4,15 @@ import json
 import threading
 import time
 
+import josepy as jose
 import pytest
-from acme import challenges, messages
+from acme import challenges, errors, messages
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
-from sqlmodel import Session, delete
+from sqlmodel import Session, delete, select
 
 import main
 
@@ -137,7 +138,7 @@ def test_failure_is_shared_and_the_next_request_retries(monkeypatch):
 def test_request_with_another_key_waits_for_the_running_issuance(monkeypatch):
     events = []
 
-    async def issue_through_cas(csr, wb_serial):
+    async def issue_through_cas(csr, _wb_serial):
         events.append("start")
         await asyncio.sleep(0.2)
         events.append("end")
@@ -193,6 +194,25 @@ def test_issuance_finishes_when_the_client_goes_away(fake_ca):
     assert main.find_reusable_certificate(SERIAL, main.request_fingerprint(csr)) is not None
 
 
+def test_cancelled_joiner_does_not_cancel_the_issuance(fake_ca):
+    calls = fake_ca
+    csr = make_csr(make_key())
+
+    async def run():
+        first = asyncio.ensure_future(issue(csr))
+        await asyncio.sleep(0.02)
+        joiner = asyncio.ensure_future(issue(csr))
+        await asyncio.sleep(0.02)
+        joiner.cancel()  # the retrying PLC gave up again
+        return await first
+
+    result = asyncio.run(run())
+    assert calls == [SERIAL]
+    assert x509.load_pem_x509_certificate(result["fullchain_pem"].encode()).public_key() == csr_public_key(
+        csr
+    )
+
+
 def test_repeat_request_reuses_certificate(fake_ca):
     calls = fake_ca
     key = make_key()
@@ -215,6 +235,15 @@ def test_certificate_is_reused_during_the_first_half_of_its_lifetime(lifetime_da
     main.store_certificate(SERIAL, fingerprint, "fakeca", chain)
     assert (main.find_reusable_certificate(SERIAL, fingerprint) is not None) is reused
     assert main.find_reusable_certificate("otherserial", fingerprint) is None
+
+
+@pytest.mark.parametrize("days_left, reused", [(80, True), (60, False)])
+def test_reuse_follows_the_configured_fraction(days_left, reused, monkeypatch):
+    monkeypatch.setattr(main.settings, "cert_reuse_min_remaining_fraction", 0.8)
+    key = make_key()
+    fingerprint = main.request_fingerprint(make_csr(key))
+    main.store_certificate(SERIAL, fingerprint, "fakeca", make_chain(key.public_key(), days_left=days_left))
+    assert (main.find_reusable_certificate(SERIAL, fingerprint) is not None) is reused
 
 
 def test_reuse_can_be_disabled(monkeypatch):
@@ -284,6 +313,10 @@ def order_resource(authorizations=()):
     )
 
 
+async def _no_sleep(_seconds):
+    return None
+
+
 def deadline(seconds=30):
     return datetime.datetime.now() + datetime.timedelta(seconds=seconds)
 
@@ -300,7 +333,7 @@ def test_wait_for_order_ready_returns_server_state(final, monkeypatch):
 def test_wait_for_order_ready_raises_on_invalid_order(monkeypatch):
     monkeypatch.setattr(main.asyncio, "sleep", _no_sleep)
     client = FakeAcmeClient(["invalid"])
-    with pytest.raises(main.errors.Error):
+    with pytest.raises(errors.Error):
         asyncio.run(make_issuer(client).wait_for_order_ready(order_resource(), deadline()))
 
 
@@ -341,7 +374,7 @@ def test_sign_reports_an_order_rejected_during_finalization(monkeypatch):
     with pytest.raises(main.CaAttemptError) as excinfo:
         sign_with(client, make_csr(make_key()), monkeypatch)
     assert client.finalized == 1
-    assert isinstance(excinfo.value.__cause__, main.errors.IssuanceError)
+    assert isinstance(excinfo.value.__cause__, errors.IssuanceError)
 
 
 def test_sign_fails_on_an_order_in_an_unexpected_state(monkeypatch):
@@ -376,7 +409,7 @@ def authorization(status, serial=SERIAL):
 
 class ChallengeClient:
     def __init__(self):
-        self.net = type("Net", (), {"key": main.CertificateIssuer.create_account_key(None)})()
+        self.net = type("Net", (), {"key": main.CertificateIssuer.create_account_key()})()
         self.answered = []
 
     def answer_challenge(self, challb, _response):
@@ -410,7 +443,7 @@ def test_wait_for_order_ready_raises_the_ca_error(monkeypatch):
             "error": {"type": "urn:ietf:params:acme:error:unauthorized", "detail": "bad TXT"},
         }
     )
-    with pytest.raises(main.errors.IssuanceError) as excinfo:
+    with pytest.raises(errors.IssuanceError) as excinfo:
         asyncio.run(make_issuer(client).wait_for_order_ready(order_resource(), deadline()))
     assert "bad TXT" in str(excinfo.value.error)
 
@@ -418,11 +451,12 @@ def test_wait_for_order_ready_raises_the_ca_error(monkeypatch):
 def test_wait_for_order_ready_gives_up_at_the_deadline(monkeypatch):
     monkeypatch.setattr(main.asyncio, "sleep", _no_sleep)
     client = FakeAcmeClient(["pending"] * 1000)
-    with pytest.raises(main.errors.TimeoutError):
+    with pytest.raises(errors.TimeoutError):
         asyncio.run(make_issuer(client).wait_for_order_ready(order_resource(), deadline(0.05)))
 
 
-def test_certificate_is_returned_when_storing_it_fails(fake_ca, monkeypatch, caplog):
+@pytest.mark.usefixtures("fake_ca")
+def test_certificate_is_returned_when_storing_it_fails(monkeypatch, caplog):
     def broken_store(*_args):
         raise RuntimeError("disk full")
 
@@ -439,7 +473,7 @@ def test_storing_drops_only_the_serials_expired_certificates():
     def stored():
         with Session(main.engine) as session:
             return sorted(
-                (c.wb_serial, c.ca_name) for c in session.exec(main.select(main.IssuedCertificate)).all()
+                (c.wb_serial, c.ca_name) for c in session.exec(select(main.IssuedCertificate)).all()
             )
 
     key = make_key()
@@ -466,10 +500,6 @@ def test_storing_drops_only_the_serials_expired_certificates():
 
     main.store_certificate(SERIAL, fingerprint, "new", make_chain(key.public_key(), days_left=90))
     assert stored() == [(SERIAL, "new"), (SERIAL, "valid"), ("otherserial", "expired-other")]
-
-
-async def _no_sleep(_seconds):
-    return None
 
 
 def test_malformed_request_is_logged(caplog):
@@ -531,7 +561,7 @@ def test_existing_account_is_used_without_taking_the_lock(monkeypatch):
     monkeypatch.setattr(main.CertificateIssuer, "find_account", lambda _self: "account")
     monkeypatch.setattr(main.CertificateIssuer, "use_account", lambda _self, account: used.append(account))
     issuer = main.CertificateIssuer(main.CA_PROVIDERS[0], main.engine)
-    with main.account_lock(issuer.directory_url):  # as if another request were registering
+    with main._account_registration_lock:  # as if another request were registering
         thread = threading.Thread(target=issuer.get_acme_client_and_account)
         thread.start()
         thread.join(timeout=2)
@@ -539,18 +569,60 @@ def test_existing_account_is_used_without_taking_the_lock(monkeypatch):
     assert used == ["account"]
 
 
-def test_registered_account_is_stored_and_found_again(monkeypatch):
-    class Registrar:
-        def new_account(self, _reg_msg):
-            return type("Registration", (), {"uri": "https://ca.example/acct/1"})()
+ZEROSSL = main.AcmeProvider(
+    name="zerossl",
+    directory_url="https://zerossl.example/directory",
+    eab_kid="kid-1",
+    eab_hmac_key=jose.b64.b64encode(b"0123456789abcdef0123456789abcdef").decode(),
+)
 
-    def connect(self, _directory_url):
+
+class FakeNet:
+    account = None
+
+
+class Registrar:
+    """Stands in for ClientV2 while registering: records the registration message."""
+
+    def __init__(self):
+        self.net = FakeNet()
+        self.registrations = []
+
+    def new_account(self, reg_msg):
+        self.registrations.append(reg_msg)
+        return type("Registration", (), {"uri": "https://ca.example/acct/1"})()
+
+
+@pytest.fixture
+def fake_connect(monkeypatch):
+    """Replace connect(): no network, a Registrar as client, and record the directory URLs."""
+    connected = []
+
+    def connect(self, directory_url):
+        connected.append(directory_url)
+        self.directory = messages.Directory({"newAccount": directory_url + "/new-account"})
         self.client_acme = Registrar()
 
     monkeypatch.setattr(main.CertificateIssuer, "connect", connect)
-    issuer = main.CertificateIssuer(main.CA_PROVIDERS[0], main.engine)
-    assert issuer.find_account() is None
-    issuer.register_account()
-    account = issuer.find_account()
+    return connected
+
+
+@pytest.mark.parametrize("provider", [None, ZEROSSL], ids=["letsencrypt", "zerossl-eab"])
+def test_registered_account_is_stored_and_used_again(provider, fake_connect):
+    provider = provider or main.CA_PROVIDERS[0]
+    registering = main.CertificateIssuer(provider, main.engine)
+    registering.get_acme_client_and_account()
+    (reg_msg,) = registering.client_acme.registrations
+    assert (reg_msg.external_account_binding is not None) is bool(provider.eab_kid)
+
+    account = registering.find_account()
     assert account.account_uri == "https://ca.example/acct/1"
-    assert main.jose.JWK.json_loads(account.jwk.decode("utf8")) == issuer.acc_key
+    assert (account.eab_kid, account.eab_hmac_key) == (provider.eab_kid, provider.eab_hmac_key)
+
+    # The next issuance finds the stored account and signs as it, without registering again.
+    issuer = main.CertificateIssuer(provider, main.engine)
+    issuer.get_acme_client_and_account()
+    assert issuer.client_acme.registrations == []
+    assert issuer.client_acme.net.account == {"uri": "https://ca.example/acct/1"}
+    assert issuer.acc_key == registering.acc_key
+    assert fake_connect == [provider.directory_url, provider.directory_url]

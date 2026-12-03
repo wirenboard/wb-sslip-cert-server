@@ -366,15 +366,42 @@ async def reuse_or_issue(csr: bytes, wb_serial: str, fingerprint: str) -> str:
     return fullchain_pem
 
 
-# One lock per ACME directory, so that two requests arriving together on a fresh
-# database (or after new EAB credentials) don't both register an account at the CA.
-_account_locks: dict[str, threading.Lock] = {}
-_account_locks_guard = threading.Lock()
+async def issue_through_cas(csr: bytes, wb_serial: str) -> tuple[str, str]:
+    """Issue a certificate, trying the configured CAs in order.
+
+    An outage or a rate limit at the primary CA then does not take certificate
+    issuance down with it. Returns the name of the CA that issued and the chain.
+    """
+    last_error = None
+    for provider in CA_PROVIDERS:
+        logging.info("Requesting a certificate for %s from %s", wb_serial, provider.name)
+        try:
+            fullchain_pem = await CertificateIssuer(provider, engine).sign(csr)
+        except DnsAuthError as exc:
+            # Our own DNS side is broken; another CA would hit the same wall.
+            logging.error("DNS-01 challenge could not be published", exc_info=exc)
+            raise HTTPException(
+                status_code=503, detail="Failed to publish the DNS-01 challenge record"
+            ) from exc
+        except CaAttemptError as exc:
+            logging.warning("CA %s failed to issue a certificate: %s", provider.name, exc)
+            last_error = exc
+            continue
+
+        logging.info("Got a certificate for %s from %s", wb_serial, provider.name)
+        logging.debug("resulting cert chain %s", fullchain_pem)
+        return provider.name, fullchain_pem
+
+    raise HTTPException(
+        status_code=502,
+        detail=f"All configured CAs failed to issue a certificate. Last error: {last_error}",
+    )
 
 
-def account_lock(directory_url: str) -> threading.Lock:
-    with _account_locks_guard:
-        return _account_locks.setdefault(directory_url, threading.Lock())
+# Serializes account registration, so that two requests arriving together on a fresh
+# database (or after new EAB credentials) don't both register an account at a CA.
+# Registration happens once per CA, so one lock for all of them costs nothing.
+_account_registration_lock = threading.Lock()
 
 
 # The acme library, requests and SQLite are synchronous. Every call to them from a coroutine
@@ -388,14 +415,13 @@ class CertificateIssuer:
         self.acc_key = None
         self.directory = None
         self.client_acme = None
-        self.regr = None
-        self.upstream_account = None
         self.provider_name = provider.name
         self.eab_kid = provider.eab_kid
         self.eab_hmac_key = provider.eab_hmac_key
         self.directory_url = provider.directory_url
 
-    def create_account_key(self):
+    @staticmethod
+    def create_account_key():
         return jose.JWKRSA(
             key=rsa.generate_private_key(public_exponent=65537, key_size=2048, backend=default_backend())
         )
@@ -409,7 +435,7 @@ class CertificateIssuer:
         """
         account = self.find_account()
         if account is None:
-            with account_lock(self.directory_url):
+            with _account_registration_lock:
                 account = self.find_account()
                 if account is None:
                     self.register_account()
@@ -438,7 +464,6 @@ class CertificateIssuer:
         self.acc_key = jose.JWK.json_loads(account.jwk.decode("utf8"))
         self.connect(account.directory_url)
         self.client_acme.net.account = {"uri": account.account_uri}
-        self.upstream_account = account
 
     def register_account(self):
         """Register a new account at the CA (accepting its terms) and store it."""
@@ -459,9 +484,9 @@ class CertificateIssuer:
         else:
             reg_msg = messages.NewRegistration.from_data(email=self.email, terms_of_service_agreed=True)
 
-        self.regr = self.client_acme.new_account(reg_msg)
+        registration = self.client_acme.new_account(reg_msg)
         account = CertbotBackendAccount(
-            account_uri=self.regr.uri,
+            account_uri=registration.uri,
             jwk=self.acc_key.json_dumps().encode("utf8"),
             email=self.email,
             eab_kid=self.eab_kid,
@@ -471,8 +496,6 @@ class CertificateIssuer:
         with Session(self.engine) as session:
             session.add(account)
             session.commit()
-            session.refresh(account)
-        self.upstream_account = account
 
     async def validate_challenges(self, orderr: messages.OrderResource, deadline: datetime.datetime):
         authz_list = orderr.authorizations
@@ -735,35 +758,3 @@ async def issue_cert(
 
     fullchain_pem = await get_certificate(csr, wb_serial, fingerprint)
     return {"fullchain_pem": fullchain_pem}
-
-
-async def issue_through_cas(csr: bytes, wb_serial: str) -> tuple[str, str]:
-    """Issue a certificate, trying the configured CAs in order.
-
-    An outage or a rate limit at the primary CA then does not take certificate
-    issuance down with it. Returns the name of the CA that issued and the chain.
-    """
-    last_error = None
-    for provider in CA_PROVIDERS:
-        logging.info("Requesting a certificate for %s from %s", wb_serial, provider.name)
-        try:
-            fullchain_pem = await CertificateIssuer(provider, engine).sign(csr)
-        except DnsAuthError as exc:
-            # Our own DNS side is broken; another CA would hit the same wall.
-            logging.error("DNS-01 challenge could not be published", exc_info=exc)
-            raise HTTPException(
-                status_code=503, detail="Failed to publish the DNS-01 challenge record"
-            ) from exc
-        except CaAttemptError as exc:
-            logging.warning("CA %s failed to issue a certificate: %s", provider.name, exc)
-            last_error = exc
-            continue
-
-        logging.info("Got a certificate for %s from %s", wb_serial, provider.name)
-        logging.debug("resulting cert chain %s", fullchain_pem)
-        return provider.name, fullchain_pem
-
-    raise HTTPException(
-        status_code=502,
-        detail=f"All configured CAs failed to issue a certificate. Last error: {last_error}",
-    )
