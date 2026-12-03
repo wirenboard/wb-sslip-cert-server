@@ -137,6 +137,16 @@ class CaAttemptError(RuntimeError):
     """Issuing through one CA failed in a way another CA might handle."""
 
 
+async def run_blocking(func, *args, **kwargs):
+    """Run a blocking call (ACME client, requests, SQLite) in a worker thread.
+
+    The acme library is synchronous. Called straight from a coroutine, every
+    request to the CA stalls the event loop, so one slow CA holds up every other
+    PLC's request, including ones that would be answered from the database.
+    """
+    return await asyncio.to_thread(func, *args, **kwargs)
+
+
 def extract_identifiers(csr_pem: bytes) -> tuple[list[str], list[str]]:
     """Extract DNS and IP identifiers from a CSR.
     :param csr_pem: The CSR in PEM format.
@@ -296,8 +306,8 @@ class CertificateIssuer:
                     # Our DNS server for ACME challenges is typically run on the same machine,
                     # so we don't really need async http here
                     try:
-                        authenticator_response = requests.post(
-                            settings.dns_auth_url, data=json.dumps(data), timeout=10
+                        authenticator_response = await run_blocking(
+                            requests.post, settings.dns_auth_url, data=json.dumps(data), timeout=10
                         )
                     except requests.RequestException as exc:
                         raise DnsAuthError(f"DNS server at {settings.dns_auth_url} is unreachable") from exc
@@ -307,7 +317,7 @@ class CertificateIssuer:
                     await asyncio.sleep(settings.dns_auth_propagation_delay)
 
                     # Let the CA server know that we are ready for the challenge.
-                    self.client_acme.answer_challenge(challb, response)
+                    await run_blocking(self.client_acme.answer_challenge, challb, response)
 
     async def poll_authorizations(
         self, orderr: messages.OrderResource, deadline: datetime.datetime
@@ -318,7 +328,8 @@ class CertificateIssuer:
         responses = []
         for url in orderr.body.authorizations:
             while datetime.datetime.now() < deadline:
-                authzr = self.client_acme._authzr_from_response(self.client_acme._post_as_get(url), uri=url)
+                authz_response = await run_blocking(self.client_acme._post_as_get, url)
+                authzr = self.client_acme._authzr_from_response(authz_response, uri=url)
                 if authzr.body.status != messages.STATUS_PENDING:  # pylint: disable=no-member
                     responses.append(authzr)
                     break
@@ -354,7 +365,7 @@ class CertificateIssuer:
 
         while datetime.datetime.now() < deadline:
             await asyncio.sleep(1)
-            response = self.client_acme._post_as_get(orderr.uri)
+            response = await run_blocking(self.client_acme._post_as_get, orderr.uri)
             body = messages.Order.from_json(response.json())
             if body.status == messages.STATUS_INVALID:
                 if body.error is not None:
@@ -363,11 +374,14 @@ class CertificateIssuer:
                     "The certificate order failed. No further information was provided by the server."
                 )
             if body.status == messages.STATUS_VALID and body.certificate is not None:
-                certificate_response = self.client_acme._post_as_get(body.certificate)
+                certificate_response = await run_blocking(self.client_acme._post_as_get, body.certificate)
                 orderr = orderr.update(body=body, fullchain_pem=certificate_response.text)
                 if fetch_alternative_chains:
                     alt_chains_urls = self.client_acme._get_links(certificate_response, "alternate")
-                    alt_chains = [self.client_acme._post_as_get(url).text for url in alt_chains_urls]
+                    alt_chains = [
+                        (await run_blocking(self.client_acme._post_as_get, url)).text
+                        for url in alt_chains_urls
+                    ]
                     orderr = orderr.update(alternative_fullchains_pem=alt_chains)
                 return orderr
         raise errors.TimeoutError()
@@ -381,9 +395,9 @@ class CertificateIssuer:
         """
         deadline = datetime.datetime.now() + datetime.timedelta(seconds=settings.issuing_timeout)
         try:
-            self.get_acme_client_and_account()
+            await run_blocking(self.get_acme_client_and_account)
 
-            orderr = self.client_acme.new_order(csr)
+            orderr = await run_blocking(self.client_acme.new_order, csr)
             logging.debug("orderr: %s", orderr)
 
             logging.debug("Got order status: %s", orderr.body.status)
@@ -400,7 +414,7 @@ class CertificateIssuer:
             logging.debug("Got order status (2): %s", orderr.body.status)
             if orderr.body.status == messages.STATUS_READY:
                 # Finalize the order
-                orderr = self.client_acme.begin_finalization(orderr)
+                orderr = await run_blocking(self.client_acme.begin_finalization, orderr)
 
             logging.debug("Got order status (3): %s", orderr.body.status)
             if orderr.body.status in [messages.STATUS_PROCESSING, messages.STATUS_VALID]:
