@@ -205,23 +205,49 @@ def test_reuse_can_be_disabled(monkeypatch):
     assert main.find_reusable_certificate(SERIAL, fingerprint) is None
 
 
+CERT_URL = "https://ca.example/cert/1"
+
+
 class FakeResponse:
-    def __init__(self, body):
+    def __init__(self, body=None, text=""):
         self.body = body
+        self.text = text
 
     def json(self):
         return self.body
 
 
 class FakeAcmeClient:
-    def __init__(self, statuses):
-        self.statuses = list(statuses)
-        self.polled = 0
+    """Stands in for acme.client.ClientV2: replays order states, serves one certificate."""
 
-    def _post_as_get(self, _url):
+    def __init__(self, statuses, new_order_status="pending", chain=""):
+        self.statuses = list(statuses)
+        self.new_order_status = new_order_status
+        self.chain = chain
+        self.polled = 0
+        self.finalized = 0
+
+    def _post_as_get(self, url):
+        if url == CERT_URL:
+            return FakeResponse(text=self.chain)
         self.polled += 1
-        status = self.statuses.pop(0)
-        return FakeResponse({"status": status, "identifiers": [], "authorizations": []})
+        body = {"status": self.statuses.pop(0), "identifiers": [], "authorizations": []}
+        if body["status"] == "valid":
+            body["certificate"] = CERT_URL
+        return FakeResponse(body)
+
+    def new_order(self, _csr):
+        return messages.OrderResource(
+            body=messages.Order(
+                status=messages.Status.from_json(self.new_order_status), identifiers=[], authorizations=[]
+            ),
+            uri="https://ca.example/order/1",
+            authorizations=[],
+        )
+
+    def begin_finalization(self, orderr):
+        self.finalized += 1
+        return orderr.update(body=orderr.body.update(status=messages.STATUS_PROCESSING))
 
 
 def make_issuer(fake_client):
@@ -256,6 +282,44 @@ def test_wait_for_order_ready_raises_on_invalid_order(monkeypatch):
     client = FakeAcmeClient(["invalid"])
     with pytest.raises(main.errors.Error):
         asyncio.run(make_issuer(client).wait_for_order_ready(order_resource(), deadline()))
+
+
+def sign_with(client, csr, monkeypatch):
+    monkeypatch.setattr(main.asyncio, "sleep", _no_sleep)
+    issuer = make_issuer(client)
+    monkeypatch.setattr(issuer, "get_acme_client_and_account", lambda: None)
+    return asyncio.run(issuer.sign(csr))
+
+
+@pytest.mark.parametrize(
+    "new_order_status, statuses, finalized",
+    [
+        ("valid", ["valid"], 0),  # an order already finalized elsewhere: just collect it
+        ("ready", ["valid"], 1),
+        ("pending", ["pending", "ready", "processing", "valid"], 1),
+        ("pending", ["processing", "valid"], 0),  # finalized by someone else meanwhile
+    ],
+)
+def test_sign_finalizes_only_ready_orders(new_order_status, statuses, finalized, monkeypatch):
+    key = make_key()
+    chain = make_chain(key.public_key(), days_left=90)
+    client = FakeAcmeClient(statuses, new_order_status=new_order_status, chain=chain)
+    assert sign_with(client, make_csr(key), monkeypatch) == chain
+    assert client.finalized == finalized
+    assert not client.statuses, "every order state should have been polled"
+
+
+def test_sign_fails_on_an_order_in_an_unexpected_state(monkeypatch):
+    client = FakeAcmeClient([], new_order_status="invalid")
+    with pytest.raises(main.CaAttemptError, match="status"):
+        sign_with(client, make_csr(make_key()), monkeypatch)
+
+
+def test_sign_rejects_a_certificate_for_another_key(monkeypatch):
+    chain = make_chain(make_key().public_key(), days_left=90)
+    client = FakeAcmeClient(["valid"], new_order_status="valid", chain=chain)
+    with pytest.raises(main.CaAttemptError, match="does not match"):
+        sign_with(client, make_csr(make_key()), monkeypatch)
 
 
 def test_validate_challenges_skips_non_pending_authorizations(monkeypatch):

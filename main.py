@@ -233,6 +233,14 @@ def utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def certificate_matches_csr(fullchain_pem: str, csr_pem: bytes) -> bool:
+    """Whether the chain's leaf certificate is for the CSR's public key."""
+    spki = (Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    leaf = x509.load_pem_x509_certificate(fullchain_pem.encode("utf8"))
+    csr = x509.load_pem_x509_csr(csr_pem)
+    return leaf.public_key().public_bytes(*spki) == csr.public_key().public_bytes(*spki)
+
+
 def request_fingerprint(csr_pem: bytes) -> str:
     """Identify what a CSR asks for: its public key and its (lower-cased) names.
 
@@ -617,6 +625,13 @@ class CertificateIssuer:
             logging.debug("Got order status (3): %s", orderr.body.status)
             if orderr.body.status in [messages.STATUS_PROCESSING, messages.STATUS_VALID]:
                 orderr = await self.poll_finalization(orderr, deadline)
+                if not certificate_matches_csr(orderr.fullchain_pem, csr):
+                    # An order the CA handed back may have been finalized with another CSR,
+                    # e.g. by an earlier attempt that timed out after finalizing. Its
+                    # certificate is useless to this PLC and must not be stored for its key.
+                    raise CaAttemptError(
+                        f"{self.provider_name}: issued certificate does not match the CSR key"
+                    )
                 return orderr.fullchain_pem
 
             logging.debug("Got order status (4): %s", orderr.body.status)
