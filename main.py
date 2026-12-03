@@ -285,6 +285,17 @@ class CertificateIssuer:
         authz_list = orderr.authorizations
 
         for authz in authz_list:
+            # A CA reuses an authorization that is already valid (an earlier order for the same
+            # name). Answering it again is pointless, and publishing its TXT value would overwrite
+            # the record another pending authorization still needs.
+            if authz.body.status != messages.STATUS_PENDING:  # pylint: disable=no-member
+                logging.debug(
+                    "Skipping authorization for %s in status %s",
+                    authz.body.identifier.value,
+                    authz.body.status,
+                )
+                continue
+
             # Choosing challenge.
             # authz.body.challenges is a set of ChallengeBody objects.
             for challb in authz.body.challenges:
@@ -348,6 +359,31 @@ class CertificateIssuer:
             raise errors.ValidationError(failed)
         return orderr.update(authorizations=responses)
 
+    async def wait_for_order_ready(
+        self, orderr: messages.OrderResource, deadline: datetime.datetime
+    ) -> messages.OrderResource:
+        """Poll the order until it leaves 'pending', and return it with the server's state.
+
+        Valid authorizations do not mean the order can be finalized right away: the CA
+        moves it to 'ready' on its own schedule, and if the same order was already
+        finalized elsewhere (a CA hands out the existing pending order for an identical
+        request) it is 'processing' or 'valid' instead. Finalizing on the assumption that
+        it is 'ready' gives orderNotReady in both cases.
+        """
+        while datetime.datetime.now() < deadline:
+            response = await run_blocking(self.client_acme._post_as_get, orderr.uri)
+            body = messages.Order.from_json(response.json())
+            if body.status == messages.STATUS_INVALID:
+                if body.error is not None:
+                    raise errors.IssuanceError(body.error)
+                raise errors.Error(
+                    "The order became invalid. No further information was provided by the server."
+                )
+            if body.status != messages.STATUS_PENDING:
+                return orderr.update(body=body)
+            await asyncio.sleep(1)
+        raise errors.TimeoutError()
+
     async def poll_finalization(
         self,
         orderr: messages.OrderResource,
@@ -404,12 +440,7 @@ class CertificateIssuer:
             if orderr.body.status == messages.STATUS_PENDING:
                 await self.validate_challenges(orderr, deadline)
                 orderr = await self.poll_authorizations(orderr, deadline)
-
-                # According to 7.1.6, we can assume that the order transitions to "ready" state
-                # once all the authorizations are verified (i.e. are "valid")
-
-                # what a nice way to update a single field
-                orderr = orderr.update(body=orderr.body.update(status=messages.STATUS_READY))
+                orderr = await self.wait_for_order_ready(orderr, deadline)
 
             logging.debug("Got order status (2): %s", orderr.body.status)
             if orderr.body.status == messages.STATUS_READY:
