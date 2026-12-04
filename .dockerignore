@@ -1,0 +1,11 @@
+.git
+.github
+.idea
+.vscode
+.env
+__pycache__
+*.pyc
+database.db
+db/
+tests/
+requirements-dev.txt
