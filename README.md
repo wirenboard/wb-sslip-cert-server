@@ -40,7 +40,8 @@ Everything is configured through environment variables; a `.env` file next to
 request for a serial whose issuance is already running with a different key
 first waits for that issuance to end (see below). Keep the PLC-side HTTP timeout
 above `ISSUING_TIMEOUT × len(CA_ORDER)`; a PLC that gives up earlier and retries
-is answered from the running issuance or the stored certificate.
+with the same key is answered from the running issuance or the stored
+certificate, one that retries with a new key starts an issuance of its own.
 
 ### Repeat requests
 

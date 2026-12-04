@@ -429,7 +429,7 @@ class CertificateIssuer:
     def get_acme_client_and_account(self):
         """Set up the ACME client with this CA's account, registering the account on first use.
 
-        Runs in a worker thread. Only registration takes the per-CA lock, and the account is
+        Runs in a worker thread. Only registration takes the shared registration lock, and the account is
         looked up again under it, so two requests arriving together on a fresh database
         register one account. Routine issuances never wait on another one's network calls.
         """

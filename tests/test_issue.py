@@ -626,3 +626,88 @@ def test_registered_account_is_stored_and_used_again(provider, fake_connect):
     assert issuer.client_acme.net.account == {"uri": "https://ca.example/acct/1"}
     assert issuer.acc_key == registering.acc_key
     assert fake_connect == [provider.directory_url, provider.directory_url]
+
+
+def ca(name):
+    return main.AcmeProvider(
+        name=name, directory_url=f"https://{name}.example/dir", eab_kid=None, eab_hmac_key=None
+    )
+
+
+@pytest.fixture
+def two_cas(monkeypatch):
+    """Two CAs whose sign() fails as told per CA name; records the order they were tried in."""
+    tried, failures = [], {}
+
+    async def sign(self, csr):
+        tried.append(self.provider_name)
+        if self.provider_name in failures:
+            raise failures[self.provider_name]
+        return make_chain(csr_public_key(csr), days_left=90)
+
+    monkeypatch.setattr(main, "CA_PROVIDERS", [ca("primary"), ca("fallback")])
+    monkeypatch.setattr(main.CertificateIssuer, "sign", sign)
+    return tried, failures
+
+
+def test_issue_through_cas_falls_back_to_the_next_ca(two_cas):
+    tried, failures = two_cas
+    failures["primary"] = main.CaAttemptError("primary: rate limited")
+    csr = make_csr(make_key())
+    ca_name, chain = asyncio.run(main.issue_through_cas(csr, SERIAL))
+    assert tried == ["primary", "fallback"]
+    assert ca_name == "fallback"
+    assert x509.load_pem_x509_certificate(chain.encode()).public_key() == csr_public_key(csr)
+
+
+def test_issue_through_cas_stops_at_the_first_ca_that_issues(two_cas):
+    tried, _ = two_cas
+    ca_name, _chain = asyncio.run(main.issue_through_cas(make_csr(make_key()), SERIAL))
+    assert (tried, ca_name) == (["primary"], "primary")
+
+
+def test_issue_through_cas_answers_503_when_the_dns_side_fails(two_cas):
+    tried, failures = two_cas
+    failures["primary"] = main.DnsAuthError("DNS helper unreachable")
+    with pytest.raises(main.HTTPException) as excinfo:
+        asyncio.run(main.issue_through_cas(make_csr(make_key()), SERIAL))
+    assert excinfo.value.status_code == 503
+    assert tried == ["primary"], "another CA would need the same DNS record"
+
+
+def test_issue_through_cas_answers_502_when_every_ca_fails(two_cas):
+    tried, failures = two_cas
+    failures["primary"] = main.CaAttemptError("primary: timed out")
+    failures["fallback"] = main.CaAttemptError("fallback: rejected")
+    with pytest.raises(main.HTTPException) as excinfo:
+        asyncio.run(main.issue_through_cas(make_csr(make_key()), SERIAL))
+    assert excinfo.value.status_code == 502
+    assert "fallback: rejected" in excinfo.value.detail
+    assert tried == ["primary", "fallback"]
+
+
+@pytest.mark.usefixtures("fake_connect")
+def test_each_ca_and_eab_key_finds_its_own_account(monkeypatch):
+    registered = []
+
+    def new_account(_self, _reg_msg):
+        registered.append(f"https://ca.example/acct/{len(registered)}")
+        return type("Registration", (), {"uri": registered[-1]})()
+
+    monkeypatch.setattr(Registrar, "new_account", new_account)
+    providers = [
+        main.CA_PROVIDERS[0],  # Let's Encrypt, no EAB
+        ca("other"),  # another CA without EAB: only the directory tells it from Let's Encrypt
+        ZEROSSL,
+        # the same CA with rotated EAB credentials: only the EAB key tells it from ZEROSSL
+        main.AcmeProvider(
+            name="zerossl",
+            directory_url=ZEROSSL.directory_url,
+            eab_kid="kid-2",
+            eab_hmac_key=ZEROSSL.eab_hmac_key,
+        ),
+    ]
+    for provider in providers:
+        main.CertificateIssuer(provider, main.engine).register_account()
+    found = [main.CertificateIssuer(p, main.engine).find_account().account_uri for p in providers]
+    assert found == registered
