@@ -1,4 +1,7 @@
 certbot==4.1.1
+# main.py uses acme's private ClientV2 API (_post_as_get, ...); pin what the tests ran with
+acme==5.10.0
+josepy==2.3.0
 python-multipart==0.0.20
 python-dotenv==1.1.1
 pydantic_settings==2.10.1
